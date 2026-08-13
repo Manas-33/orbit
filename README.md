@@ -70,6 +70,7 @@ Every route except `/healthz` requires `Authorization: Bearer $ORBIT_API_KEY`.
 | Method & path | Description |
 |---|---|
 | `GET /healthz` | Liveness check |
+| `GET /metrics` | Prometheus metrics |
 | `POST /jobs` | Submit a job |
 | `GET /jobs?state=&limit=` | List jobs |
 | `GET /jobs/{id}` | Fetch a job |
@@ -90,11 +91,28 @@ Scheduler:
 | `ORBIT_HEARTBEAT_TTL` | `20s` | Worker is considered stale after this |
 | `ORBIT_REAPER_INTERVAL` | `10s` | Reaper sweep cadence |
 | `ORBIT_DISPATCH_INTERVAL` | `2s` | Dispatch tick / worker lease-poll hint |
+| `ORBIT_DISPATCH_WAIT` | `2s` | Long-poll window a worker parks for when the queue is empty |
 | `ORBIT_LEASE_DURATION` | `30s` | Attempt lease length |
 | `ORBIT_MAX_LOG_ROWS_PER_ATTEMPT` | `500` | Log rows retained per attempt |
 
 Worker: `ORBIT_SCHEDULER_ADDR`, `ORBIT_API_KEY`, `ORBIT_WORKER_HOSTNAME`,
 `ORBIT_WORKER_CAPACITY`, `ORBIT_HEARTBEAT_INTERVAL`, `ORBIT_LEASE_POLL_INTERVAL_MS`.
+
+## Observability
+
+The scheduler exposes Prometheus metrics at `GET /metrics` (unauthenticated): dispatch-latency
+percentiles, queue depth by state, retry / worker-reap / lease-expiry counters, and active worker
+and lease gauges.
+
+A Prometheus + Grafana stack with a provisioned **Orbit Overview** dashboard is included behind a
+compose profile:
+
+```bash
+docker compose --profile observability up --build
+```
+
+Grafana is then at `http://localhost:3000` (anonymous access enabled) and Prometheus at
+`http://localhost:9091`.
 
 ## Development
 

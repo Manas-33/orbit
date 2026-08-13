@@ -203,13 +203,14 @@ func TestChaosNoLostJobs(t *testing.T) {
 				deaths++ // abandon: leave the attempt 'processing' for the reaper
 				continue
 			}
-			require.NoError(t, repo.ReportResult(ctx, persistence.ReportResultInput{
+			_, rerr := repo.ReportResult(ctx, persistence.ReportResultInput{
 				WorkerID:      l.workerID,
 				AttemptID:     l.attemptID,
 				JobID:         l.jobID,
 				TerminalState: domain.JobStateCompleted,
 				ExitCode:      0,
-			}))
+			})
+			require.NoError(t, rerr)
 		}
 
 		// Worker's heartbeat goes stale; the reaper fails its dangling attempts and

@@ -8,6 +8,7 @@ import (
 
 	orbitv1 "github.com/manas-33/orbit/gen/orbit/v1"
 	"github.com/manas-33/orbit/internal/domain"
+	"github.com/manas-33/orbit/internal/metrics"
 	"github.com/manas-33/orbit/internal/persistence"
 	"github.com/manas-33/orbit/internal/service"
 	"google.golang.org/grpc/codes"
@@ -96,6 +97,8 @@ func (s *WorkerGRPCServer) LeaseTask(ctx context.Context, request *orbitv1.Lease
 			return &orbitv1.LeaseTaskResponse{}, nil
 		}
 	}
+
+	metrics.DispatchLatency.Observe(time.Since(job.NextRunAt).Seconds())
 	return &orbitv1.LeaseTaskResponse{
 		Lease: &orbitv1.AttemptLease{
 			AttemptId:     attempt.ID,
@@ -132,7 +135,7 @@ func (s *WorkerGRPCServer) Heartbeat(ctx context.Context, request *orbitv1.Heart
 }
 
 func (s *WorkerGRPCServer) ReportResult(ctx context.Context, request *orbitv1.ReportResultRequest) (*orbitv1.ReportResultResponse, error) {
-	if err := s.repo.ReportResult(ctx, persistence.ReportResultInput{
+	state, err := s.repo.ReportResult(ctx, persistence.ReportResultInput{
 		WorkerID:      request.GetWorkerId(),
 		AttemptID:     request.GetAttemptId(),
 		JobID:         request.GetJobId(),
@@ -140,8 +143,12 @@ func (s *WorkerGRPCServer) ReportResult(ctx context.Context, request *orbitv1.Re
 		ExitCode:      request.GetExitCode(),
 		ErrorMessage:  request.GetErrorMessage(),
 		LogRef:        request.GetLogRef(),
-	}); err != nil {
+	})
+	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
+	}
+	if state == domain.JobStateRetrying {
+		metrics.JobRetries.Inc()
 	}
 	s.hub.Signal() // a worker freed capacity — wake a parked waiter
 	return &orbitv1.ReportResultResponse{}, nil

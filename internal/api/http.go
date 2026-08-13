@@ -13,6 +13,7 @@ import (
 	"github.com/manas-33/orbit/internal/domain"
 	"github.com/manas-33/orbit/internal/persistence"
 	"github.com/manas-33/orbit/internal/service"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
 type HTTPServer struct {
@@ -41,6 +42,7 @@ func (s *HTTPServer) Handler() http.Handler {
 
 func (s *HTTPServer) routes() {
 	s.mux.HandleFunc("/healthz", s.handleHealth)
+	s.mux.Handle("/metrics", promhttp.Handler())
 	s.mux.HandleFunc("/jobs", s.handleJobs)
 	s.mux.HandleFunc("/jobs/", s.handleJobByID)
 	s.mux.HandleFunc("/workers", s.handleWorkers)
@@ -161,7 +163,7 @@ func (s *HTTPServer) handleWorkers(w http.ResponseWriter, r *http.Request) {
 
 func (s *HTTPServer) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/healthz" {
+		if r.URL.Path == "/healthz" || r.URL.Path == "/metrics" {
 			next.ServeHTTP(w, r)
 			return
 		}

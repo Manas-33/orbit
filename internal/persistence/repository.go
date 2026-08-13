@@ -350,10 +350,13 @@ func (r *Repository) RecordHeartbeat(ctx context.Context, workerID string, runni
 	return cancelled, nil
 }
 
-func (r *Repository) ReportResult(ctx context.Context, input ReportResultInput) error {
+// ReportResult records a terminal result for an attempt and advances its job. It
+// returns the job's resulting state (completed/cancelled/retrying/failed) so callers
+// can emit metrics; an empty state means the attempt was already terminal (no-op).
+func (r *Repository) ReportResult(ctx context.Context, input ReportResultInput) (domain.JobState, error) {
 	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer tx.Rollback(ctx)
 
@@ -366,10 +369,10 @@ func (r *Repository) ReportResult(ctx context.Context, input ReportResultInput) 
 		FOR UPDATE
 	`, input.AttemptID))
 	if err != nil {
-		return err
+		return "", err
 	}
 	if attempt.State != domain.JobStateProcessing {
-		return tx.Commit(ctx)
+		return "", tx.Commit(ctx)
 	}
 
 	finishedAt := time.Now().UTC()
@@ -378,9 +381,10 @@ func (r *Repository) ReportResult(ctx context.Context, input ReportResultInput) 
 		SET state = $2, exit_code = $3, error_message = $4, log_ref = $5, finished_at = $6
 		WHERE id = $1
 	`, input.AttemptID, input.TerminalState, input.ExitCode, input.ErrorMessage, input.LogRef, finishedAt); err != nil {
-		return err
+		return "", err
 	}
 
+	resultState := input.TerminalState
 	switch input.TerminalState {
 	case domain.JobStateCompleted:
 		_, err = tx.Exec(ctx, `
@@ -404,6 +408,7 @@ func (r *Repository) ReportResult(ctx context.Context, input ReportResultInput) 
 		`, input.JobID).Scan(&maxAttempts, &backoff)
 		if err == nil {
 			if attempt.AttemptNumber < maxAttempts {
+				resultState = domain.JobStateRetrying
 				_, err = tx.Exec(ctx, `
 					UPDATE jobs
 					SET state = 'retrying',
@@ -412,6 +417,7 @@ func (r *Repository) ReportResult(ctx context.Context, input ReportResultInput) 
 					WHERE id = $1
 				`, input.JobID, input.ErrorMessage, durationToInterval(time.Duration(backoff)*time.Second))
 			} else {
+				resultState = domain.JobStateFailed
 				_, err = tx.Exec(ctx, `
 					UPDATE jobs
 					SET state = 'failed',
@@ -423,7 +429,7 @@ func (r *Repository) ReportResult(ctx context.Context, input ReportResultInput) 
 		}
 	}
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	if _, err := tx.Exec(ctx, `
@@ -431,9 +437,12 @@ func (r *Repository) ReportResult(ctx context.Context, input ReportResultInput) 
 		SET running_tasks = GREATEST(running_tasks - 1, 0)
 		WHERE id = $1
 	`, input.WorkerID); err != nil {
-		return err
+		return "", err
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return "", err
+	}
+	return resultState, nil
 }
 
 func (r *Repository) AppendLog(ctx context.Context, attemptID, chunk string, maxRows int) error {
@@ -671,6 +680,46 @@ func (r *Repository) ExpireStaleLeases(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 	return reclaimed, nil
+}
+
+// Stats is a point-in-time snapshot used to publish gauges.
+type Stats struct {
+	JobsByState   map[string]int
+	WorkersActive int
+	LeasesActive  int
+}
+
+// CollectStats returns queue depth by job state, the active worker count, and the
+// number of in-flight leases.
+func (r *Repository) CollectStats(ctx context.Context) (Stats, error) {
+	stats := Stats{JobsByState: make(map[string]int)}
+
+	rows, err := r.pool.Query(ctx, `SELECT state::text, count(*) FROM jobs GROUP BY state`)
+	if err != nil {
+		return stats, err
+	}
+	for rows.Next() {
+		var state string
+		var count int
+		if err := rows.Scan(&state, &count); err != nil {
+			rows.Close()
+			return stats, err
+		}
+		stats.JobsByState[state] = count
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return stats, err
+	}
+	rows.Close()
+
+	if err := r.pool.QueryRow(ctx, `SELECT count(*) FROM workers WHERE status = 'active'`).Scan(&stats.WorkersActive); err != nil {
+		return stats, err
+	}
+	if err := r.pool.QueryRow(ctx, `SELECT count(*) FROM job_attempts WHERE state = 'processing'`).Scan(&stats.LeasesActive); err != nil {
+		return stats, err
+	}
+	return stats, nil
 }
 
 func defaultEnv(input map[string]string) map[string]string {

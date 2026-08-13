@@ -5,6 +5,8 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/manas-33/orbit/internal/domain"
+	"github.com/manas-33/orbit/internal/metrics"
 	"github.com/manas-33/orbit/internal/persistence"
 )
 
@@ -42,6 +44,7 @@ func (o *Orchestrator) Run(ctx context.Context) {
 			return err
 		}
 		if len(staleWorkers) > 0 {
+			metrics.WorkersReaped.Add(float64(len(staleWorkers)))
 			o.log.Warn("reaped stale workers", "count", len(staleWorkers), "workers", staleWorkers)
 		}
 
@@ -50,10 +53,34 @@ func (o *Orchestrator) Run(ctx context.Context) {
 			return err
 		}
 		if len(expired) > 0 {
+			metrics.LeasesExpired.Add(float64(len(expired)))
 			o.log.Warn("reclaimed expired leases", "count", len(expired), "attempts", expired)
 		}
 		return nil
 	})
+
+	go o.runLoop(ctx, "metrics", o.dispatchEvery, func(ctx context.Context) error {
+		stats, err := o.repo.CollectStats(ctx)
+		if err != nil {
+			return err
+		}
+		for _, st := range allJobStates {
+			metrics.QueueDepth.WithLabelValues(string(st)).Set(float64(stats.JobsByState[string(st)]))
+		}
+		metrics.WorkersActive.Set(float64(stats.WorkersActive))
+		metrics.LeasesActive.Set(float64(stats.LeasesActive))
+		return nil
+	})
+}
+
+var allJobStates = []domain.JobState{
+	domain.JobStateCreated,
+	domain.JobStateQueued,
+	domain.JobStateProcessing,
+	domain.JobStateRetrying,
+	domain.JobStateCompleted,
+	domain.JobStateFailed,
+	domain.JobStateCancelled,
 }
 
 func (o *Orchestrator) runLoop(ctx context.Context, name string, interval time.Duration, fn func(context.Context) error) {
