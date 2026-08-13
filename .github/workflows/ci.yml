@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: Unit (build · vet · test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go build ./...
+      - run: go vet ./...
+      - run: go test ./...
+
+  integration:
+    name: Integration + chaos (-race, real Postgres)
+    runs-on: ubuntu-latest
+    env:
+      TESTCONTAINERS_RYUK_DISABLED: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      # testcontainers-go starts its own ephemeral Postgres via the Docker daemon
+      # that ubuntu-latest ships with — no `services:` block needed.
+      - name: Integration + chaos tests (race detector on)
+        run: go test -race -tags=integration -timeout 300s ./...
+
+  python:
+    name: Python worker tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --upgrade pip
+      - run: pip install -r requirements.txt
+      - run: PYTHONPATH=worker python -m pytest worker/tests
+
+  proto-drift:
+    name: Protobuf stubs in sync
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: arduino/setup-protoc@v3
+        with:
+          version: "34.1"
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install codegen plugins (pinned to the versions in the committed stubs)
+        run: |
+          go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.6
+          go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.5.1
+          python -m pip install grpcio-tools==1.73.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Regenerate stubs and fail if they drift from what's committed
+        run: |
+          make proto
+          # Ignore only the protoc *compiler* version comment (e.g. "protoc v7.34.1"),
+          # which can vary by protoc build; real API/descriptor drift is still caught.
+          git diff --exit-code -I 'protoc[[:space:]]+v[0-9]' -- gen worker/orbit_worker/stubs \
+            || { echo "::error::Generated protobuf stubs are stale — run 'make proto' and commit the result."; exit 1; }
