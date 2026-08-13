@@ -33,14 +33,16 @@ func newTestDB(t *testing.T) (*pgxpool.Pool, func()) {
 	t.Helper()
 	ctx := context.Background()
 
-	migration, err := filepath.Abs(filepath.Join("..", "..", "migrations", "001_init.sql"))
+	init001, err := filepath.Abs(filepath.Join("..", "..", "migrations", "001_init.sql"))
+	require.NoError(t, err)
+	init002, err := filepath.Abs(filepath.Join("..", "..", "migrations", "002_dag.sql"))
 	require.NoError(t, err)
 
 	container, err := postgres.Run(ctx, "postgres:16",
 		postgres.WithDatabase("orbit"),
 		postgres.WithUsername("orbit"),
 		postgres.WithPassword("orbit"),
-		postgres.WithInitScripts(migration),
+		postgres.WithInitScripts(init001, init002),
 		testcontainers.WithWaitStrategy(
 			wait.ForLog("database system is ready to accept connections").
 				WithOccurrence(2).
@@ -293,4 +295,148 @@ func TestExpireStaleLeasesReclaimsHungAttempt(t *testing.T) {
 	reclaimed2, err := repo.ExpireStaleLeases(ctx)
 	require.NoError(t, err)
 	require.Empty(t, reclaimed2)
+}
+
+func graphJobReq() domain.CreateJobRequest {
+	return domain.CreateJobRequest{
+		Image:          "alpine:3.20",
+		Command:        []string{"true"},
+		TimeoutSeconds: 30,
+		RetryPolicy:    domain.RetryPolicy{MaxAttempts: 1, BackoffSeconds: 1},
+	}
+}
+
+func jobState(t *testing.T, repo *persistence.Repository, ctx context.Context, id string) domain.JobState {
+	t.Helper()
+	j, err := repo.GetJob(ctx, id)
+	require.NoError(t, err)
+	return j.State
+}
+
+// leaseAndComplete leases whatever job is available and reports it completed,
+// returning the completed job's ID.
+func leaseAndComplete(t *testing.T, repo *persistence.Repository, ctx context.Context, workerID string) string {
+	t.Helper()
+	attempt, job, err := repo.LeaseJob(ctx, workerID)
+	require.NoError(t, err)
+	require.NotNil(t, attempt, "expected a job available to lease")
+	_, err = repo.ReportResult(ctx, persistence.ReportResultInput{
+		WorkerID:      workerID,
+		AttemptID:     attempt.ID,
+		JobID:         job.ID,
+		TerminalState: domain.JobStateCompleted,
+		ExitCode:      0,
+	})
+	require.NoError(t, err)
+	return job.ID
+}
+
+// TestGraphReadinessGating proves DAG readiness: a diamond (A,B -> C -> D) starts
+// with roots queued and dependents blocked, and each dependent is promoted only once
+// all of its dependencies complete.
+func TestGraphReadinessGating(t *testing.T) {
+	pool, cleanup := newTestDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	repo := persistence.NewRepository(pool, 30*time.Second)
+
+	jobs, err := repo.CreateGraph(ctx, domain.CreateGraphRequest{
+		Nodes: []domain.GraphNode{
+			{Key: "a", CreateJobRequest: graphJobReq()},
+			{Key: "b", CreateJobRequest: graphJobReq()},
+			{Key: "c", CreateJobRequest: graphJobReq()},
+			{Key: "d", CreateJobRequest: graphJobReq()},
+		},
+		Edges: []domain.GraphEdge{
+			{Job: "c", DependsOn: "a"},
+			{Job: "c", DependsOn: "b"},
+			{Job: "d", DependsOn: "c"},
+		},
+	})
+	require.NoError(t, err)
+	require.Len(t, jobs, 4)
+	id := map[string]string{"a": jobs[0].ID, "b": jobs[1].ID, "c": jobs[2].ID, "d": jobs[3].ID}
+
+	// Roots queued, dependents blocked.
+	require.Equal(t, domain.JobStateQueued, jobState(t, repo, ctx, id["a"]))
+	require.Equal(t, domain.JobStateQueued, jobState(t, repo, ctx, id["b"]))
+	require.Equal(t, domain.JobStateBlocked, jobState(t, repo, ctx, id["c"]))
+	require.Equal(t, domain.JobStateBlocked, jobState(t, repo, ctx, id["d"]))
+
+	w, err := repo.RegisterWorker(ctx, "graph-worker", 4, "api-key")
+	require.NoError(t, err)
+
+	// Complete one root: C still needs the other, stays blocked.
+	leaseAndComplete(t, repo, ctx, w.ID)
+	require.Equal(t, domain.JobStateBlocked, jobState(t, repo, ctx, id["c"]))
+
+	// Complete the second root: C becomes runnable, D still blocked on C.
+	leaseAndComplete(t, repo, ctx, w.ID)
+	require.Equal(t, domain.JobStateQueued, jobState(t, repo, ctx, id["c"]))
+	require.Equal(t, domain.JobStateBlocked, jobState(t, repo, ctx, id["d"]))
+
+	// Complete C (the only runnable job): D becomes runnable.
+	require.Equal(t, id["c"], leaseAndComplete(t, repo, ctx, w.ID))
+	require.Equal(t, domain.JobStateQueued, jobState(t, repo, ctx, id["d"]))
+
+	// Complete D: whole graph done.
+	require.Equal(t, id["d"], leaseAndComplete(t, repo, ctx, w.ID))
+	for _, k := range []string{"a", "b", "c", "d"} {
+		require.Equal(t, domain.JobStateCompleted, jobState(t, repo, ctx, id[k]))
+	}
+}
+
+// TestGraphFailurePropagation proves fail-fast: when a mid-graph job fails, its
+// transitive dependents are cancelled rather than left blocked forever.
+func TestGraphFailurePropagation(t *testing.T) {
+	pool, cleanup := newTestDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	repo := persistence.NewRepository(pool, 30*time.Second)
+
+	jobs, err := repo.CreateGraph(ctx, domain.CreateGraphRequest{
+		Nodes: []domain.GraphNode{
+			{Key: "a", CreateJobRequest: graphJobReq()},
+			{Key: "b", CreateJobRequest: graphJobReq()},
+			{Key: "c", CreateJobRequest: graphJobReq()},
+		},
+		Edges: []domain.GraphEdge{
+			{Job: "b", DependsOn: "a"},
+			{Job: "c", DependsOn: "b"},
+		},
+	})
+	require.NoError(t, err)
+	id := map[string]string{"a": jobs[0].ID, "b": jobs[1].ID, "c": jobs[2].ID}
+
+	w, err := repo.RegisterWorker(ctx, "graph-worker", 4, "api-key")
+	require.NoError(t, err)
+
+	// Complete A -> B runnable, C still blocked.
+	require.Equal(t, id["a"], leaseAndComplete(t, repo, ctx, w.ID))
+	require.Equal(t, domain.JobStateQueued, jobState(t, repo, ctx, id["b"]))
+	require.Equal(t, domain.JobStateBlocked, jobState(t, repo, ctx, id["c"]))
+
+	// Lease B and fail it terminally (max_attempts=1).
+	attempt, job, err := repo.LeaseJob(ctx, w.ID)
+	require.NoError(t, err)
+	require.Equal(t, id["b"], job.ID)
+	state, err := repo.ReportResult(ctx, persistence.ReportResultInput{
+		WorkerID:      w.ID,
+		AttemptID:     attempt.ID,
+		JobID:         job.ID,
+		TerminalState: domain.JobStateFailed,
+		ExitCode:      1,
+		ErrorMessage:  "boom",
+	})
+	require.NoError(t, err)
+	require.Equal(t, domain.JobStateFailed, state)
+
+	// B failed; C cancelled by downstream propagation.
+	require.Equal(t, domain.JobStateFailed, jobState(t, repo, ctx, id["b"]))
+	cJob, err := repo.GetJob(ctx, id["c"])
+	require.NoError(t, err)
+	require.Equal(t, domain.JobStateCancelled, cJob.State)
+	require.Equal(t, "upstream dependency failed", cJob.LastError)
 }

@@ -45,6 +45,7 @@ func (s *HTTPServer) routes() {
 	s.mux.Handle("/metrics", promhttp.Handler())
 	s.mux.HandleFunc("/jobs", s.handleJobs)
 	s.mux.HandleFunc("/jobs/", s.handleJobByID)
+	s.mux.HandleFunc("/graphs", s.handleGraphs)
 	s.mux.HandleFunc("/workers", s.handleWorkers)
 }
 
@@ -90,6 +91,27 @@ func (s *HTTPServer) handleJobs(w http.ResponseWriter, r *http.Request) {
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
+}
+
+// handleGraphs submits a DAG of jobs and dependency edges. Root jobs start queued;
+// dependent jobs start blocked and are promoted as their dependencies complete.
+func (s *HTTPServer) handleGraphs(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var req domain.CreateGraphRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	jobs, err := s.repo.CreateGraph(r.Context(), req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	s.hub.Signal() // root jobs are queued and ready to lease
+	writeJSON(w, http.StatusCreated, jobs)
 }
 
 func (s *HTTPServer) handleJobByID(w http.ResponseWriter, r *http.Request) {

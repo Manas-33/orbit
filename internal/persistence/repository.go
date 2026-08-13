@@ -70,6 +70,159 @@ func (r *Repository) CreateJob(ctx context.Context, request domain.CreateJobRequ
 	return scanJob(row)
 }
 
+// CreateGraph inserts a DAG of jobs and their dependency edges atomically. Nodes
+// with no dependencies start 'queued'; nodes with dependencies start 'blocked' and
+// are promoted as their dependencies complete. The edge set is checked for cycles
+// before anything is written.
+func (r *Repository) CreateGraph(ctx context.Context, request domain.CreateGraphRequest) ([]domain.Job, error) {
+	if len(request.Nodes) == 0 {
+		return nil, errors.New("graph must contain at least one node")
+	}
+
+	keys := make(map[string]struct{}, len(request.Nodes))
+	for _, node := range request.Nodes {
+		if node.Key == "" {
+			return nil, errors.New("every node needs a non-empty key")
+		}
+		if _, dup := keys[node.Key]; dup {
+			return nil, fmt.Errorf("duplicate node key %q", node.Key)
+		}
+		if node.Image == "" || len(node.Command) == 0 {
+			return nil, fmt.Errorf("node %q needs image and command", node.Key)
+		}
+		keys[node.Key] = struct{}{}
+	}
+
+	deps := make(map[string][]string, len(request.Nodes))
+	hasDep := make(map[string]bool, len(request.Nodes))
+	for _, edge := range request.Edges {
+		if _, ok := keys[edge.Job]; !ok {
+			return nil, fmt.Errorf("edge references unknown node %q", edge.Job)
+		}
+		if _, ok := keys[edge.DependsOn]; !ok {
+			return nil, fmt.Errorf("edge references unknown node %q", edge.DependsOn)
+		}
+		if edge.Job == edge.DependsOn {
+			return nil, fmt.Errorf("node %q cannot depend on itself", edge.Job)
+		}
+		deps[edge.Job] = append(deps[edge.Job], edge.DependsOn)
+		hasDep[edge.Job] = true
+	}
+
+	order := make([]string, 0, len(request.Nodes))
+	for _, node := range request.Nodes {
+		order = append(order, node.Key)
+	}
+	if err := detectCycle(order, deps); err != nil {
+		return nil, err
+	}
+
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	idByKey := make(map[string]string, len(request.Nodes))
+	jobs := make([]domain.Job, 0, len(request.Nodes))
+	for _, node := range request.Nodes {
+		command, err := json.Marshal(node.Command)
+		if err != nil {
+			return nil, err
+		}
+		env, err := json.Marshal(defaultEnv(node.Env))
+		if err != nil {
+			return nil, err
+		}
+		state := domain.JobStateQueued
+		if hasDep[node.Key] {
+			state = domain.JobStateBlocked
+		}
+		timeout := node.TimeoutSeconds
+		if timeout <= 0 {
+			timeout = 300
+		}
+		job, err := scanJob(tx.QueryRow(ctx, `
+			INSERT INTO jobs (
+				state, priority, image, command, env, timeout_seconds,
+				retry_max_attempts, retry_backoff_seconds, resource_cpu, resource_memory_mb
+			)
+			VALUES ($1::job_state, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+			RETURNING id, state, priority, image, command, env, timeout_seconds,
+				retry_max_attempts, retry_backoff_seconds, resource_cpu, resource_memory_mb,
+				cancel_requested, next_run_at, last_error, created_at, updated_at, completed_at
+		`,
+			string(state),
+			node.Priority,
+			node.Image,
+			command,
+			env,
+			timeout,
+			max(node.RetryPolicy.MaxAttempts, 1),
+			max(node.RetryPolicy.BackoffSeconds, 1),
+			node.ResourceHints.CPU,
+			node.ResourceHints.MemoryMB,
+		))
+		if err != nil {
+			return nil, err
+		}
+		idByKey[node.Key] = job.ID
+		jobs = append(jobs, job)
+	}
+
+	for _, edge := range request.Edges {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO job_dependencies (job_id, depends_on_job_id)
+			VALUES ($1, $2)
+			ON CONFLICT DO NOTHING
+		`, idByKey[edge.Job], idByKey[edge.DependsOn]); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return jobs, nil
+}
+
+// detectCycle reports an error if the dependency edges (job -> its dependencies)
+// contain a cycle, using a depth-first three-colour traversal.
+func detectCycle(nodes []string, deps map[string][]string) error {
+	const (
+		white = 0
+		gray  = 1
+		black = 2
+	)
+	color := make(map[string]int, len(nodes))
+
+	var visit func(string) error
+	visit = func(n string) error {
+		color[n] = gray
+		for _, dep := range deps[n] {
+			switch color[dep] {
+			case gray:
+				return fmt.Errorf("dependency cycle detected at %q", dep)
+			case white:
+				if err := visit(dep); err != nil {
+					return err
+				}
+			}
+		}
+		color[n] = black
+		return nil
+	}
+
+	for _, n := range nodes {
+		if color[n] == white {
+			if err := visit(n); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (r *Repository) GetJob(ctx context.Context, id string) (domain.Job, error) {
 	row := r.pool.QueryRow(ctx, `
 		SELECT id, state, priority, image, command, env, timeout_seconds,
@@ -114,24 +267,43 @@ func (r *Repository) ListJobs(ctx context.Context, state string, limit int) ([]d
 }
 
 func (r *Repository) CancelJob(ctx context.Context, id string) (domain.Job, error) {
-	row := r.pool.QueryRow(ctx, `
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return domain.Job{}, err
+	}
+	defer tx.Rollback(ctx)
+
+	job, err := scanJob(tx.QueryRow(ctx, `
 		UPDATE jobs
 		SET
 			cancel_requested = TRUE,
 			state = CASE
-				WHEN state IN ('queued', 'retrying', 'created') THEN 'cancelled'::job_state
+				WHEN state IN ('created', 'queued', 'retrying', 'blocked') THEN 'cancelled'::job_state
 				ELSE state
 			END,
 			completed_at = CASE
-				WHEN state IN ('queued', 'retrying', 'created') THEN NOW()
+				WHEN state IN ('created', 'queued', 'retrying', 'blocked') THEN NOW()
 				ELSE completed_at
 			END
 		WHERE id = $1
 		RETURNING id, state, priority, image, command, env, timeout_seconds,
 			retry_max_attempts, retry_backoff_seconds, resource_cpu, resource_memory_mb,
 			cancel_requested, next_run_at, last_error, created_at, updated_at, completed_at
-	`, id)
-	return scanJob(row)
+	`, id))
+	if err != nil {
+		return domain.Job{}, err
+	}
+
+	if job.State == domain.JobStateCancelled {
+		if err := cancelDownstream(ctx, tx, id, "upstream dependency cancelled"); err != nil {
+			return domain.Job{}, err
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return domain.Job{}, err
+	}
+	return job, nil
 }
 
 func (r *Repository) RetryJob(ctx context.Context, id string) (domain.Job, error) {
@@ -387,17 +559,21 @@ func (r *Repository) ReportResult(ctx context.Context, input ReportResultInput) 
 	resultState := input.TerminalState
 	switch input.TerminalState {
 	case domain.JobStateCompleted:
-		_, err = tx.Exec(ctx, `
+		if _, err = tx.Exec(ctx, `
 			UPDATE jobs
 			SET state = 'completed', completed_at = $2, last_error = NULL
 			WHERE id = $1 AND state = 'processing'
-		`, input.JobID, finishedAt)
+		`, input.JobID, finishedAt); err == nil {
+			err = promoteReadyDependents(ctx, tx, input.JobID)
+		}
 	case domain.JobStateCancelled:
-		_, err = tx.Exec(ctx, `
+		if _, err = tx.Exec(ctx, `
 			UPDATE jobs
 			SET state = 'cancelled', completed_at = $2, last_error = $3
 			WHERE id = $1 AND state = 'processing'
-		`, input.JobID, finishedAt, input.ErrorMessage)
+		`, input.JobID, finishedAt, input.ErrorMessage); err == nil {
+			err = cancelDownstream(ctx, tx, input.JobID, "upstream dependency cancelled")
+		}
 	default:
 		var maxAttempts, backoff int32
 		err = tx.QueryRow(ctx, `
@@ -418,13 +594,15 @@ func (r *Repository) ReportResult(ctx context.Context, input ReportResultInput) 
 				`, input.JobID, input.ErrorMessage, durationToInterval(time.Duration(backoff)*time.Second))
 			} else {
 				resultState = domain.JobStateFailed
-				_, err = tx.Exec(ctx, `
+				if _, err = tx.Exec(ctx, `
 					UPDATE jobs
 					SET state = 'failed',
 						last_error = $2,
 						completed_at = $3
 					WHERE id = $1
-				`, input.JobID, input.ErrorMessage, finishedAt)
+				`, input.JobID, input.ErrorMessage, finishedAt); err == nil {
+					err = cancelDownstream(ctx, tx, input.JobID, "upstream dependency failed")
+				}
 			}
 		}
 	}
@@ -604,12 +782,14 @@ func advanceAfterFailedAttempt(ctx context.Context, tx pgx.Tx, a failedAttempt, 
 
 	switch {
 	case a.cancelRequested:
-		_, err := tx.Exec(ctx, `
+		if _, err := tx.Exec(ctx, `
 			UPDATE jobs
 			SET state = 'cancelled', completed_at = NOW(), last_error = $2
 			WHERE id = $1 AND state = 'processing'
-		`, a.jobID, "cancelled after "+reason)
-		return err
+		`, a.jobID, "cancelled after "+reason); err != nil {
+			return err
+		}
+		return cancelDownstream(ctx, tx, a.jobID, "upstream dependency cancelled")
 	case a.attemptNumber < a.maxAttempts:
 		_, err := tx.Exec(ctx, `
 			UPDATE jobs
@@ -618,13 +798,53 @@ func advanceAfterFailedAttempt(ctx context.Context, tx pgx.Tx, a failedAttempt, 
 		`, a.jobID, reason, durationToInterval(time.Duration(a.backoffSeconds)*time.Second))
 		return err
 	default:
-		_, err := tx.Exec(ctx, `
+		if _, err := tx.Exec(ctx, `
 			UPDATE jobs
 			SET state = 'failed', completed_at = NOW(), last_error = $2
 			WHERE id = $1 AND state = 'processing'
-		`, a.jobID, reason)
-		return err
+		`, a.jobID, reason); err != nil {
+			return err
+		}
+		return cancelDownstream(ctx, tx, a.jobID, "upstream dependency failed")
 	}
+}
+
+// promoteReadyDependents moves any 'blocked' dependents of the just-completed job to
+// 'queued', but only once every one of their dependencies has completed.
+func promoteReadyDependents(ctx context.Context, tx pgx.Tx, completedJobID string) error {
+	_, err := tx.Exec(ctx, `
+		UPDATE jobs
+		SET state = 'queued'
+		WHERE state = 'blocked'
+			AND id IN (SELECT job_id FROM job_dependencies WHERE depends_on_job_id = $1)
+			AND NOT EXISTS (
+				SELECT 1
+				FROM job_dependencies d
+				JOIN jobs dep ON dep.id = d.depends_on_job_id
+				WHERE d.job_id = jobs.id AND dep.state <> 'completed'
+			)
+	`, completedJobID)
+	return err
+}
+
+// cancelDownstream fail-fast cancels every transitive dependent of a job that has
+// failed or been cancelled. Dependents are still 'blocked' at that point (a job only
+// leaves 'blocked' once all its dependencies complete), so one recursive sweep covers
+// the whole downstream subtree.
+func cancelDownstream(ctx context.Context, tx pgx.Tx, jobID, reason string) error {
+	_, err := tx.Exec(ctx, `
+		WITH RECURSIVE downstream AS (
+			SELECT job_id FROM job_dependencies WHERE depends_on_job_id = $1
+			UNION
+			SELECT d.job_id
+			FROM job_dependencies d
+			JOIN downstream ds ON d.depends_on_job_id = ds.job_id
+		)
+		UPDATE jobs
+		SET state = 'cancelled', completed_at = NOW(), last_error = $2
+		WHERE id IN (SELECT job_id FROM downstream) AND state = 'blocked'
+	`, jobID, reason)
+	return err
 }
 
 // ExpireStaleLeases reclaims individual attempts whose lease has passed

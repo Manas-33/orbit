@@ -76,7 +76,30 @@ Every route except `/healthz` requires `Authorization: Bearer $ORBIT_API_KEY`.
 | `GET /jobs/{id}` | Fetch a job |
 | `POST /jobs/{id}/cancel` | Request cancellation |
 | `POST /jobs/{id}/retry` | Requeue a failed/cancelled job |
+| `POST /graphs` | Submit a DAG of dependent jobs |
 | `GET /workers` | List registered workers |
+
+### Job graphs (DAG)
+
+Submit dependent jobs as a graph — a dependent stays `blocked` until all its dependencies
+complete, and a failed dependency fail-fast cancels everything downstream:
+
+```bash
+curl -X POST http://localhost:8080/graphs \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer orbit-dev-key' \
+  -d '{
+    "nodes": [
+      {"key": "extract",   "image": "alpine:3.20", "command": ["sh","-c","echo extract"]},
+      {"key": "transform", "image": "alpine:3.20", "command": ["sh","-c","echo transform"]},
+      {"key": "load",      "image": "alpine:3.20", "command": ["sh","-c","echo load"]}
+    ],
+    "edges": [
+      {"job": "transform", "depends_on": "extract"},
+      {"job": "load",      "depends_on": "transform"}
+    ]
+  }'
+```
 
 ## Configuration
 

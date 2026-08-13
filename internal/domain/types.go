@@ -12,6 +12,7 @@ const (
 	JobStateCompleted  JobState = "completed"
 	JobStateFailed     JobState = "failed"
 	JobStateCancelled  JobState = "cancelled"
+	JobStateBlocked    JobState = "blocked"
 )
 
 type WorkerStatus string
@@ -92,4 +93,24 @@ type CreateJobRequest struct {
 	TimeoutSeconds int32             `json:"timeout_seconds"`
 	RetryPolicy    RetryPolicy       `json:"retry_policy"`
 	ResourceHints  ResourceHints     `json:"resource_hints"`
+}
+
+// GraphNode is one job in a submitted DAG, identified by a client-supplied key that
+// edges reference.
+type GraphNode struct {
+	Key string `json:"key"`
+	CreateJobRequest
+}
+
+// GraphEdge declares that Job depends on DependsOn (both are node keys): Job only
+// becomes runnable once DependsOn — and all its other dependencies — complete.
+type GraphEdge struct {
+	Job       string `json:"job"`
+	DependsOn string `json:"depends_on"`
+}
+
+// CreateGraphRequest submits a DAG of jobs plus their dependency edges atomically.
+type CreateGraphRequest struct {
+	Nodes []GraphNode `json:"nodes"`
+	Edges []GraphEdge `json:"edges"`
 }
