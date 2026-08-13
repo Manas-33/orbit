@@ -1,0 +1,139 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+
+	orbitv1 "github.com/manas-33/orbit/gen/orbit/v1"
+	"github.com/manas-33/orbit/internal/domain"
+	"github.com/manas-33/orbit/internal/persistence"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+type WorkerGRPCServer struct {
+	orbitv1.UnimplementedWorkerServiceServer
+	log             *slog.Logger
+	repo            *persistence.Repository
+	apiKey          string
+	heartbeatSecs   int32
+	leasePollMillis int32
+	maxLogRows      int
+}
+
+func NewWorkerGRPCServer(logger *slog.Logger, repo *persistence.Repository, apiKey string, heartbeatSecs, leasePollMillis int32, maxLogRows int) *WorkerGRPCServer {
+	return &WorkerGRPCServer{
+		log:             logger,
+		repo:            repo,
+		apiKey:          apiKey,
+		heartbeatSecs:   heartbeatSecs,
+		leasePollMillis: leasePollMillis,
+		maxLogRows:      maxLogRows,
+	}
+}
+
+func (s *WorkerGRPCServer) RegisterWorker(ctx context.Context, request *orbitv1.RegisterWorkerRequest) (*orbitv1.RegisterWorkerResponse, error) {
+	if request.GetApiKey() != s.apiKey {
+		return nil, status.Error(codes.Unauthenticated, "invalid api key")
+	}
+	worker, err := s.repo.RegisterWorker(ctx, request.GetHostname(), request.GetCapacity(), request.GetApiKey())
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	return &orbitv1.RegisterWorkerResponse{
+		Worker: &orbitv1.Worker{
+			Id:                worker.ID,
+			Hostname:          worker.Hostname,
+			Capacity:          worker.Capacity,
+			RunningTasks:      worker.RunningTasks,
+			Status:            string(worker.Status),
+			RegisteredAtUnix:  worker.RegisteredAt.Unix(),
+			LastHeartbeatUnix: worker.LastHeartbeatAt.Unix(),
+		},
+		HeartbeatIntervalSeconds: s.heartbeatSecs,
+		LeasePollIntervalMillis:  s.leasePollMillis,
+	}, nil
+}
+
+func (s *WorkerGRPCServer) UnregisterWorker(ctx context.Context, request *orbitv1.UnregisterWorkerRequest) (*orbitv1.UnregisterWorkerResponse, error) {
+	if err := s.repo.UnregisterWorker(ctx, request.GetWorkerId()); err != nil {
+		if errors.Is(err, persistence.ErrNotFound) {
+			return nil, status.Error(codes.NotFound, err.Error())
+		}
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	return &orbitv1.UnregisterWorkerResponse{}, nil
+}
+
+func (s *WorkerGRPCServer) LeaseTask(ctx context.Context, request *orbitv1.LeaseTaskRequest) (*orbitv1.LeaseTaskResponse, error) {
+	attempt, job, err := s.repo.LeaseJob(ctx, request.GetWorkerId())
+	if err != nil {
+		if errors.Is(err, persistence.ErrNotFound) {
+			return nil, status.Error(codes.NotFound, err.Error())
+		}
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	if attempt == nil || job == nil {
+		return &orbitv1.LeaseTaskResponse{}, nil
+	}
+	return &orbitv1.LeaseTaskResponse{
+		Lease: &orbitv1.AttemptLease{
+			AttemptId:     attempt.ID,
+			JobId:         job.ID,
+			AttemptNumber: attempt.AttemptNumber,
+			Priority:      job.Priority,
+			Spec: &orbitv1.JobSpec{
+				Image:          job.Image,
+				Command:        job.Command,
+				Env:            job.Env,
+				TimeoutSeconds: job.TimeoutSeconds,
+				RetryPolicy: &orbitv1.RetryPolicy{
+					MaxAttempts:    job.RetryPolicy.MaxAttempts,
+					BackoffSeconds: job.RetryPolicy.BackoffSeconds,
+				},
+				ResourceHints: &orbitv1.ResourceHints{
+					Cpu:      job.ResourceHints.CPU,
+					MemoryMb: job.ResourceHints.MemoryMB,
+				},
+			},
+		},
+	}, nil
+}
+
+func (s *WorkerGRPCServer) Heartbeat(ctx context.Context, request *orbitv1.HeartbeatRequest) (*orbitv1.HeartbeatResponse, error) {
+	cancelAttemptIDs, err := s.repo.RecordHeartbeat(ctx, request.GetWorkerId(), request.GetRunningTasks(), request.GetActiveAttemptIds())
+	if err != nil {
+		if errors.Is(err, persistence.ErrNotFound) {
+			return nil, status.Error(codes.NotFound, err.Error())
+		}
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	return &orbitv1.HeartbeatResponse{CancelAttemptIds: cancelAttemptIDs}, nil
+}
+
+func (s *WorkerGRPCServer) ReportResult(ctx context.Context, request *orbitv1.ReportResultRequest) (*orbitv1.ReportResultResponse, error) {
+	if err := s.repo.ReportResult(ctx, persistence.ReportResultInput{
+		WorkerID:      request.GetWorkerId(),
+		AttemptID:     request.GetAttemptId(),
+		JobID:         request.GetJobId(),
+		TerminalState: domain.JobState(request.GetTerminalState()),
+		ExitCode:      request.GetExitCode(),
+		ErrorMessage:  request.GetErrorMessage(),
+		LogRef:        request.GetLogRef(),
+	}); err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	return &orbitv1.ReportResultResponse{}, nil
+}
+
+func (s *WorkerGRPCServer) AppendLog(ctx context.Context, request *orbitv1.AppendLogRequest) (*orbitv1.AppendLogResponse, error) {
+	if request.GetAttemptId() == "" || request.GetLogChunk() == "" {
+		return &orbitv1.AppendLogResponse{}, nil
+	}
+	if err := s.repo.AppendLog(ctx, request.GetAttemptId(), request.GetLogChunk(), s.maxLogRows); err != nil {
+		s.log.Warn("failed to append logs", "attempt_id", request.GetAttemptId(), "error", err)
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	return &orbitv1.AppendLogResponse{}, nil
+}

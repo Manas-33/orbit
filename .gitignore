@@ -1,0 +1,33 @@
+# Go
+/orbit-scheduler
+/scheduler
+*.exe
+*.test
+*.out
+coverage.*
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Tooling / test caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# OS / editor
+.DS_Store
+*.swp
+*.swo
+.idea/
+.vscode/
+
+# Local env
+.env
+.env.local
+
+# Internal planning doc (résumé-alignment notes — keep out of the public repo)
+PLAN.md

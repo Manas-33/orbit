@@ -1,0 +1,106 @@
+syntax = "proto3";
+
+package orbit.v1;
+
+option go_package = "github.com/manas-33/orbit/gen/orbit/v1;orbitv1";
+
+message RetryPolicy {
+  int32 max_attempts = 1;
+  int32 backoff_seconds = 2;
+}
+
+message ResourceHints {
+  double cpu = 1;
+  int32 memory_mb = 2;
+}
+
+message JobSpec {
+  string image = 1;
+  repeated string command = 2;
+  map<string, string> env = 3;
+  int32 timeout_seconds = 4;
+  RetryPolicy retry_policy = 5;
+  ResourceHints resource_hints = 6;
+}
+
+message Worker {
+  string id = 1;
+  string hostname = 2;
+  int32 capacity = 3;
+  int32 running_tasks = 4;
+  string status = 5;
+  int64 registered_at_unix = 6;
+  int64 last_heartbeat_unix = 7;
+}
+
+message AttemptLease {
+  string attempt_id = 1;
+  string job_id = 2;
+  int32 attempt_number = 3;
+  int32 priority = 4;
+  JobSpec spec = 5;
+}
+
+message RegisterWorkerRequest {
+  string hostname = 1;
+  int32 capacity = 2;
+  string api_key = 3;
+}
+
+message RegisterWorkerResponse {
+  Worker worker = 1;
+  int32 heartbeat_interval_seconds = 2;
+  int32 lease_poll_interval_millis = 3;
+}
+
+message UnregisterWorkerRequest {
+  string worker_id = 1;
+}
+
+message UnregisterWorkerResponse {}
+
+message LeaseTaskRequest {
+  string worker_id = 1;
+}
+
+message LeaseTaskResponse {
+  AttemptLease lease = 1;
+}
+
+message HeartbeatRequest {
+  string worker_id = 1;
+  int32 running_tasks = 2;
+  repeated string active_attempt_ids = 3;
+}
+
+message HeartbeatResponse {
+  repeated string cancel_attempt_ids = 1;
+}
+
+message ReportResultRequest {
+  string worker_id = 1;
+  string attempt_id = 2;
+  string job_id = 3;
+  string terminal_state = 4;
+  int32 exit_code = 5;
+  string error_message = 6;
+  string log_ref = 7;
+}
+
+message ReportResultResponse {}
+
+message AppendLogRequest {
+  string attempt_id = 1;
+  string log_chunk = 2;
+}
+
+message AppendLogResponse {}
+
+service WorkerService {
+  rpc RegisterWorker(RegisterWorkerRequest) returns (RegisterWorkerResponse);
+  rpc UnregisterWorker(UnregisterWorkerRequest) returns (UnregisterWorkerResponse);
+  rpc LeaseTask(LeaseTaskRequest) returns (LeaseTaskResponse);
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+  rpc ReportResult(ReportResultRequest) returns (ReportResultResponse);
+  rpc AppendLog(AppendLogRequest) returns (AppendLogResponse);
+}

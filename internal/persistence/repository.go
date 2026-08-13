@@ -1,0 +1,736 @@
+package persistence
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/manas-33/orbit/internal/domain"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+var ErrNotFound = errors.New("not found")
+
+type Repository struct {
+	pool          *pgxpool.Pool
+	leaseDuration time.Duration
+}
+
+type ReportResultInput struct {
+	WorkerID      string
+	AttemptID     string
+	JobID         string
+	TerminalState domain.JobState
+	ExitCode      int32
+	ErrorMessage  string
+	LogRef        string
+}
+
+func NewRepository(pool *pgxpool.Pool, leaseDuration time.Duration) *Repository {
+	return &Repository{pool: pool, leaseDuration: leaseDuration}
+}
+
+func (r *Repository) CreateJob(ctx context.Context, request domain.CreateJobRequest) (domain.Job, error) {
+	command, err := json.Marshal(request.Command)
+	if err != nil {
+		return domain.Job{}, err
+	}
+	env, err := json.Marshal(defaultEnv(request.Env))
+	if err != nil {
+		return domain.Job{}, err
+	}
+
+	row := r.pool.QueryRow(ctx, `
+		INSERT INTO jobs (
+			state, priority, image, command, env, timeout_seconds,
+			retry_max_attempts, retry_backoff_seconds, resource_cpu, resource_memory_mb
+		)
+		VALUES ('queued', $1, $2, $3, $4, $5, $6, $7, $8, $9)
+		RETURNING id, state, priority, image, command, env, timeout_seconds,
+			retry_max_attempts, retry_backoff_seconds, resource_cpu, resource_memory_mb,
+			cancel_requested, next_run_at, last_error, created_at, updated_at, completed_at
+	`,
+		request.Priority,
+		request.Image,
+		command,
+		env,
+		request.TimeoutSeconds,
+		max(request.RetryPolicy.MaxAttempts, 1),
+		max(request.RetryPolicy.BackoffSeconds, 1),
+		request.ResourceHints.CPU,
+		request.ResourceHints.MemoryMB,
+	)
+
+	return scanJob(row)
+}
+
+func (r *Repository) GetJob(ctx context.Context, id string) (domain.Job, error) {
+	row := r.pool.QueryRow(ctx, `
+		SELECT id, state, priority, image, command, env, timeout_seconds,
+			retry_max_attempts, retry_backoff_seconds, resource_cpu, resource_memory_mb,
+			cancel_requested, next_run_at, last_error, created_at, updated_at, completed_at
+		FROM jobs
+		WHERE id = $1
+	`, id)
+	return scanJob(row)
+}
+
+func (r *Repository) ListJobs(ctx context.Context, state string, limit int) ([]domain.Job, error) {
+	query := `
+		SELECT id, state, priority, image, command, env, timeout_seconds,
+			retry_max_attempts, retry_backoff_seconds, resource_cpu, resource_memory_mb,
+			cancel_requested, next_run_at, last_error, created_at, updated_at, completed_at
+		FROM jobs
+	`
+	args := []any{}
+	if state != "" {
+		query += ` WHERE state = $1`
+		args = append(args, state)
+	}
+	query += ` ORDER BY created_at DESC LIMIT $` + fmt.Sprint(len(args)+1)
+	args = append(args, limit)
+
+	rows, err := r.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var jobs []domain.Job
+	for rows.Next() {
+		job, err := scanJob(rows)
+		if err != nil {
+			return nil, err
+		}
+		jobs = append(jobs, job)
+	}
+	return jobs, rows.Err()
+}
+
+func (r *Repository) CancelJob(ctx context.Context, id string) (domain.Job, error) {
+	row := r.pool.QueryRow(ctx, `
+		UPDATE jobs
+		SET
+			cancel_requested = TRUE,
+			state = CASE
+				WHEN state IN ('queued', 'retrying', 'created') THEN 'cancelled'::job_state
+				ELSE state
+			END,
+			completed_at = CASE
+				WHEN state IN ('queued', 'retrying', 'created') THEN NOW()
+				ELSE completed_at
+			END
+		WHERE id = $1
+		RETURNING id, state, priority, image, command, env, timeout_seconds,
+			retry_max_attempts, retry_backoff_seconds, resource_cpu, resource_memory_mb,
+			cancel_requested, next_run_at, last_error, created_at, updated_at, completed_at
+	`, id)
+	return scanJob(row)
+}
+
+func (r *Repository) RetryJob(ctx context.Context, id string) (domain.Job, error) {
+	row := r.pool.QueryRow(ctx, `
+		UPDATE jobs
+		SET
+			state = 'retrying',
+			cancel_requested = FALSE,
+			next_run_at = NOW(),
+			last_error = NULL,
+			completed_at = NULL
+		WHERE id = $1 AND state IN ('failed', 'cancelled')
+		RETURNING id, state, priority, image, command, env, timeout_seconds,
+			retry_max_attempts, retry_backoff_seconds, resource_cpu, resource_memory_mb,
+			cancel_requested, next_run_at, last_error, created_at, updated_at, completed_at
+	`, id)
+	return scanJob(row)
+}
+
+func (r *Repository) RegisterWorker(ctx context.Context, hostname string, capacity int32, apiKey string) (domain.Worker, error) {
+	sum := sha256.Sum256([]byte(apiKey))
+	row := r.pool.QueryRow(ctx, `
+		INSERT INTO workers (hostname, capacity, running_tasks, status, api_key_hash)
+		VALUES ($1, $2, 0, 'active', $3)
+		RETURNING id, hostname, capacity, running_tasks, status, registered_at, last_heartbeat_at
+	`, hostname, capacity, hex.EncodeToString(sum[:]))
+	return scanWorker(row)
+}
+
+func (r *Repository) ValidateWorker(ctx context.Context, workerID, apiKey string) error {
+	var stored string
+	sum := sha256.Sum256([]byte(apiKey))
+	err := r.pool.QueryRow(ctx, `SELECT api_key_hash FROM workers WHERE id = $1`, workerID).Scan(&stored)
+	if err != nil {
+		return err
+	}
+	if stored != hex.EncodeToString(sum[:]) {
+		return errors.New("invalid worker credentials")
+	}
+	return nil
+}
+
+func (r *Repository) UnregisterWorker(ctx context.Context, workerID string) error {
+	tag, err := r.pool.Exec(ctx, `UPDATE workers SET status = 'offline', running_tasks = 0 WHERE id = $1`, workerID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (r *Repository) LeaseJob(ctx context.Context, workerID string) (*domain.Attempt, *domain.Job, error) {
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return nil, nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	var capacity, running int32
+	var status domain.WorkerStatus
+	err = tx.QueryRow(ctx, `
+		SELECT capacity, running_tasks, status
+		FROM workers
+		WHERE id = $1
+		FOR UPDATE
+	`, workerID).Scan(&capacity, &running, &status)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil, ErrNotFound
+		}
+		return nil, nil, err
+	}
+	if status != domain.WorkerStatusActive || running >= capacity {
+		if err := tx.Commit(ctx); err != nil {
+			return nil, nil, err
+		}
+		return nil, nil, nil
+	}
+
+	var jobID string
+	err = tx.QueryRow(ctx, `
+		SELECT id
+		FROM jobs
+		WHERE state IN ('queued', 'retrying')
+			AND cancel_requested = FALSE
+			AND next_run_at <= NOW()
+		ORDER BY priority DESC, created_at ASC
+		FOR UPDATE SKIP LOCKED
+		LIMIT 1
+	`).Scan(&jobID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			if err := tx.Commit(ctx); err != nil {
+				return nil, nil, err
+			}
+			return nil, nil, nil
+		}
+		return nil, nil, err
+	}
+
+	job, err := scanJob(tx.QueryRow(ctx, `
+		UPDATE jobs
+		SET state = 'processing'
+		WHERE id = $1
+		RETURNING id, state, priority, image, command, env, timeout_seconds,
+			retry_max_attempts, retry_backoff_seconds, resource_cpu, resource_memory_mb,
+			cancel_requested, next_run_at, last_error, created_at, updated_at, completed_at
+	`, jobID))
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var nextAttempt int32
+	err = tx.QueryRow(ctx, `
+		SELECT COALESCE(MAX(attempt_number), 0) + 1
+		FROM job_attempts
+		WHERE job_id = $1
+	`, jobID).Scan(&nextAttempt)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	attemptID := uuid.NewString()
+	attempt, err := scanAttempt(tx.QueryRow(ctx, `
+		INSERT INTO job_attempts (id, job_id, worker_id, attempt_number, state, lease_expires_at)
+		VALUES ($1, $2, $3, $4, 'processing', NOW() + $5::interval)
+		RETURNING id, job_id, worker_id, attempt_number, state, lease_expires_at, exit_code,
+			error_message, log_ref, started_at, finished_at
+	`, attemptID, jobID, workerID, nextAttempt, durationToInterval(r.leaseDuration)))
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE workers
+		SET running_tasks = running_tasks + 1, last_heartbeat_at = NOW()
+		WHERE id = $1
+	`, workerID); err != nil {
+		return nil, nil, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, nil, err
+	}
+	return &attempt, &job, nil
+}
+
+func (r *Repository) RecordHeartbeat(ctx context.Context, workerID string, runningTasks int32, activeAttemptIDs []string) ([]string, error) {
+	rawAttempts, err := json.Marshal(activeAttemptIDs)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	tag, err := tx.Exec(ctx, `
+		UPDATE workers
+		SET running_tasks = $2, last_heartbeat_at = NOW(), status = 'active'
+		WHERE id = $1
+	`, workerID, runningTasks)
+	if err != nil {
+		return nil, err
+	}
+	if tag.RowsAffected() == 0 {
+		return nil, ErrNotFound
+	}
+
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO heartbeats (worker_id, active_attempt_ids, running_tasks)
+		VALUES ($1, $2, $3)
+	`, workerID, rawAttempts, runningTasks); err != nil {
+		return nil, err
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE job_attempts
+		SET lease_expires_at = NOW() + $2::interval
+		WHERE worker_id = $1 AND state = 'processing'
+	`, workerID, durationToInterval(r.leaseDuration)); err != nil {
+		return nil, err
+	}
+
+	rows, err := tx.Query(ctx, `
+		SELECT a.id
+		FROM job_attempts a
+		JOIN jobs j ON j.id = a.job_id
+		WHERE a.worker_id = $1
+			AND a.state = 'processing'
+			AND j.cancel_requested = TRUE
+	`, workerID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var cancelled []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		cancelled = append(cancelled, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return cancelled, nil
+}
+
+func (r *Repository) ReportResult(ctx context.Context, input ReportResultInput) error {
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	var attempt domain.Attempt
+	attempt, err = scanAttempt(tx.QueryRow(ctx, `
+		SELECT id, job_id, worker_id, attempt_number, state, lease_expires_at, exit_code,
+			error_message, log_ref, started_at, finished_at
+		FROM job_attempts
+		WHERE id = $1
+		FOR UPDATE
+	`, input.AttemptID))
+	if err != nil {
+		return err
+	}
+	if attempt.State != domain.JobStateProcessing {
+		return tx.Commit(ctx)
+	}
+
+	finishedAt := time.Now().UTC()
+	if _, err := tx.Exec(ctx, `
+		UPDATE job_attempts
+		SET state = $2, exit_code = $3, error_message = $4, log_ref = $5, finished_at = $6
+		WHERE id = $1
+	`, input.AttemptID, input.TerminalState, input.ExitCode, input.ErrorMessage, input.LogRef, finishedAt); err != nil {
+		return err
+	}
+
+	switch input.TerminalState {
+	case domain.JobStateCompleted:
+		_, err = tx.Exec(ctx, `
+			UPDATE jobs
+			SET state = 'completed', completed_at = $2, last_error = NULL
+			WHERE id = $1 AND state = 'processing'
+		`, input.JobID, finishedAt)
+	case domain.JobStateCancelled:
+		_, err = tx.Exec(ctx, `
+			UPDATE jobs
+			SET state = 'cancelled', completed_at = $2, last_error = $3
+			WHERE id = $1 AND state = 'processing'
+		`, input.JobID, finishedAt, input.ErrorMessage)
+	default:
+		var maxAttempts, backoff int32
+		err = tx.QueryRow(ctx, `
+			SELECT retry_max_attempts, retry_backoff_seconds
+			FROM jobs
+			WHERE id = $1
+			FOR UPDATE
+		`, input.JobID).Scan(&maxAttempts, &backoff)
+		if err == nil {
+			if attempt.AttemptNumber < maxAttempts {
+				_, err = tx.Exec(ctx, `
+					UPDATE jobs
+					SET state = 'retrying',
+						last_error = $2,
+						next_run_at = NOW() + $3::interval
+					WHERE id = $1
+				`, input.JobID, input.ErrorMessage, durationToInterval(time.Duration(backoff)*time.Second))
+			} else {
+				_, err = tx.Exec(ctx, `
+					UPDATE jobs
+					SET state = 'failed',
+						last_error = $2,
+						completed_at = $3
+					WHERE id = $1
+				`, input.JobID, input.ErrorMessage, finishedAt)
+			}
+		}
+	}
+	if err != nil {
+		return err
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE workers
+		SET running_tasks = GREATEST(running_tasks - 1, 0)
+		WHERE id = $1
+	`, input.WorkerID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (r *Repository) AppendLog(ctx context.Context, attemptID, chunk string, maxRows int) error {
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO task_logs (attempt_id, log_chunk)
+		VALUES ($1, $2)
+	`, attemptID, chunk); err != nil {
+		return err
+	}
+
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM task_logs
+		WHERE id IN (
+			SELECT id
+			FROM task_logs
+			WHERE attempt_id = $1
+			ORDER BY created_at DESC
+			OFFSET $2
+		)
+	`, attemptID, maxRows); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (r *Repository) ListWorkers(ctx context.Context) ([]domain.Worker, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT id, hostname, capacity, running_tasks, status, registered_at, last_heartbeat_at
+		FROM workers
+		ORDER BY registered_at DESC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var workers []domain.Worker
+	for rows.Next() {
+		worker, err := scanWorker(rows)
+		if err != nil {
+			return nil, err
+		}
+		workers = append(workers, worker)
+	}
+	return workers, rows.Err()
+}
+
+func (r *Repository) ReapStaleWorkers(ctx context.Context, heartbeatTTL time.Duration) ([]string, error) {
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	rows, err := tx.Query(ctx, `
+		SELECT id
+		FROM workers
+		WHERE status = 'active'
+			AND last_heartbeat_at < NOW() - $1::interval
+		FOR UPDATE
+	`, durationToInterval(heartbeatTTL))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var staleWorkers []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		staleWorkers = append(staleWorkers, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	for _, workerID := range staleWorkers {
+		if _, err := tx.Exec(ctx, `
+			UPDATE workers
+			SET status = 'stale', running_tasks = 0
+			WHERE id = $1
+		`, workerID); err != nil {
+			return nil, err
+		}
+
+		attemptRows, err := tx.Query(ctx, `
+			SELECT a.id, a.job_id, a.attempt_number, j.retry_max_attempts, j.retry_backoff_seconds, j.cancel_requested
+			FROM job_attempts a
+			JOIN jobs j ON j.id = a.job_id
+			WHERE a.worker_id = $1
+				AND a.state = 'processing'
+			FOR UPDATE
+		`, workerID)
+		if err != nil {
+			return nil, err
+		}
+
+		type staleAttempt struct {
+			attemptID       string
+			jobID           string
+			attemptNumber   int32
+			maxAttempts     int32
+			backoffSeconds  int32
+			cancelRequested bool
+		}
+		var attempts []staleAttempt
+		for attemptRows.Next() {
+			var item staleAttempt
+			if err := attemptRows.Scan(&item.attemptID, &item.jobID, &item.attemptNumber, &item.maxAttempts, &item.backoffSeconds, &item.cancelRequested); err != nil {
+				attemptRows.Close()
+				return nil, err
+			}
+			attempts = append(attempts, item)
+		}
+		if err := attemptRows.Err(); err != nil {
+			attemptRows.Close()
+			return nil, err
+		}
+		attemptRows.Close()
+
+		for _, attempt := range attempts {
+			if _, err := tx.Exec(ctx, `
+				UPDATE job_attempts
+				SET state = 'failed', error_message = 'worker heartbeat lost', finished_at = NOW()
+				WHERE id = $1 AND state = 'processing'
+			`, attempt.attemptID); err != nil {
+				return nil, err
+			}
+
+			switch {
+			case attempt.cancelRequested:
+				_, err = tx.Exec(ctx, `
+					UPDATE jobs
+					SET state = 'cancelled', completed_at = NOW(), last_error = 'cancelled after worker heartbeat lost'
+					WHERE id = $1
+				`, attempt.jobID)
+			case attempt.attemptNumber < attempt.maxAttempts:
+				_, err = tx.Exec(ctx, `
+					UPDATE jobs
+					SET state = 'retrying',
+						last_error = 'worker heartbeat lost',
+						next_run_at = NOW() + $2::interval
+					WHERE id = $1
+				`, attempt.jobID, durationToInterval(time.Duration(attempt.backoffSeconds)*time.Second))
+			default:
+				_, err = tx.Exec(ctx, `
+					UPDATE jobs
+					SET state = 'failed', completed_at = NOW(), last_error = 'worker heartbeat lost'
+					WHERE id = $1
+				`, attempt.jobID)
+			}
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return staleWorkers, nil
+}
+
+func defaultEnv(input map[string]string) map[string]string {
+	if input == nil {
+		return map[string]string{}
+	}
+	return input
+}
+
+func durationToInterval(value time.Duration) string {
+	return fmt.Sprintf("%.0f seconds", value.Seconds())
+}
+
+func max(value, fallback int32) int32 {
+	if value <= 0 {
+		return fallback
+	}
+	return value
+}
+
+type scanner interface {
+	Scan(dest ...any) error
+}
+
+func scanJob(row scanner) (domain.Job, error) {
+	var (
+		job         domain.Job
+		commandRaw  []byte
+		envRaw      []byte
+		lastError   *string
+		completedAt *time.Time
+	)
+	err := row.Scan(
+		&job.ID,
+		&job.State,
+		&job.Priority,
+		&job.Image,
+		&commandRaw,
+		&envRaw,
+		&job.TimeoutSeconds,
+		&job.RetryPolicy.MaxAttempts,
+		&job.RetryPolicy.BackoffSeconds,
+		&job.ResourceHints.CPU,
+		&job.ResourceHints.MemoryMB,
+		&job.CancelRequested,
+		&job.NextRunAt,
+		&lastError,
+		&job.CreatedAt,
+		&job.UpdatedAt,
+		&completedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.Job{}, ErrNotFound
+		}
+		return domain.Job{}, err
+	}
+	if err := json.Unmarshal(commandRaw, &job.Command); err != nil {
+		return domain.Job{}, err
+	}
+	if err := json.Unmarshal(envRaw, &job.Env); err != nil {
+		return domain.Job{}, err
+	}
+	if lastError != nil {
+		job.LastError = *lastError
+	}
+	job.CompletedAt = completedAt
+	return job, nil
+}
+
+func scanAttempt(row scanner) (domain.Attempt, error) {
+	var attempt domain.Attempt
+	var (
+		workerID   *string
+		errorMsg   *string
+		logRef     *string
+		exitCode   *int32
+		finishedAt *time.Time
+	)
+	err := row.Scan(
+		&attempt.ID,
+		&attempt.JobID,
+		&workerID,
+		&attempt.AttemptNumber,
+		&attempt.State,
+		&attempt.LeaseExpiresAt,
+		&exitCode,
+		&errorMsg,
+		&logRef,
+		&attempt.StartedAt,
+		&finishedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.Attempt{}, ErrNotFound
+		}
+		return domain.Attempt{}, err
+	}
+	if workerID != nil {
+		attempt.WorkerID = *workerID
+	}
+	if errorMsg != nil {
+		attempt.ErrorMessage = *errorMsg
+	}
+	if logRef != nil {
+		attempt.LogRef = *logRef
+	}
+	attempt.ExitCode = exitCode
+	attempt.FinishedAt = finishedAt
+	return attempt, nil
+}
+
+func scanWorker(row scanner) (domain.Worker, error) {
+	var worker domain.Worker
+	err := row.Scan(
+		&worker.ID,
+		&worker.Hostname,
+		&worker.Capacity,
+		&worker.RunningTasks,
+		&worker.Status,
+		&worker.RegisteredAt,
+		&worker.LastHeartbeatAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.Worker{}, ErrNotFound
+		}
+		return domain.Worker{}, err
+	}
+	return worker, nil
+}

@@ -1,0 +1,20 @@
+# VCS
+.git
+.gitignore
+
+# Python caches
+**/__pycache__/
+**/*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+
+# Docs / planning (not needed by any build)
+*.md
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
