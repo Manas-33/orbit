@@ -897,28 +897,29 @@ func (*ReportResultResponse) Descriptor() ([]byte, []int) {
 	return file_orbit_proto_rawDescGZIP(), []int{14}
 }
 
-type AppendLogRequest struct {
+type LogChunk struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	AttemptId     string                 `protobuf:"bytes,1,opt,name=attempt_id,json=attemptId,proto3" json:"attempt_id,omitempty"`
-	LogChunk      string                 `protobuf:"bytes,2,opt,name=log_chunk,json=logChunk,proto3" json:"log_chunk,omitempty"`
+	Data          string                 `protobuf:"bytes,2,opt,name=data,proto3" json:"data,omitempty"`
+	Seq           int64                  `protobuf:"varint,3,opt,name=seq,proto3" json:"seq,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *AppendLogRequest) Reset() {
-	*x = AppendLogRequest{}
+func (x *LogChunk) Reset() {
+	*x = LogChunk{}
 	mi := &file_orbit_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *AppendLogRequest) String() string {
+func (x *LogChunk) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*AppendLogRequest) ProtoMessage() {}
+func (*LogChunk) ProtoMessage() {}
 
-func (x *AppendLogRequest) ProtoReflect() protoreflect.Message {
+func (x *LogChunk) ProtoReflect() protoreflect.Message {
 	mi := &file_orbit_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -930,45 +931,53 @@ func (x *AppendLogRequest) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use AppendLogRequest.ProtoReflect.Descriptor instead.
-func (*AppendLogRequest) Descriptor() ([]byte, []int) {
+// Deprecated: Use LogChunk.ProtoReflect.Descriptor instead.
+func (*LogChunk) Descriptor() ([]byte, []int) {
 	return file_orbit_proto_rawDescGZIP(), []int{15}
 }
 
-func (x *AppendLogRequest) GetAttemptId() string {
+func (x *LogChunk) GetAttemptId() string {
 	if x != nil {
 		return x.AttemptId
 	}
 	return ""
 }
 
-func (x *AppendLogRequest) GetLogChunk() string {
+func (x *LogChunk) GetData() string {
 	if x != nil {
-		return x.LogChunk
+		return x.Data
 	}
 	return ""
 }
 
-type AppendLogResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+func (x *LogChunk) GetSeq() int64 {
+	if x != nil {
+		return x.Seq
+	}
+	return 0
 }
 
-func (x *AppendLogResponse) Reset() {
-	*x = AppendLogResponse{}
+type StreamLogsResponse struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	ChunksPersisted int32                  `protobuf:"varint,1,opt,name=chunks_persisted,json=chunksPersisted,proto3" json:"chunks_persisted,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *StreamLogsResponse) Reset() {
+	*x = StreamLogsResponse{}
 	mi := &file_orbit_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *AppendLogResponse) String() string {
+func (x *StreamLogsResponse) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*AppendLogResponse) ProtoMessage() {}
+func (*StreamLogsResponse) ProtoMessage() {}
 
-func (x *AppendLogResponse) ProtoReflect() protoreflect.Message {
+func (x *StreamLogsResponse) ProtoReflect() protoreflect.Message {
 	mi := &file_orbit_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -980,9 +989,16 @@ func (x *AppendLogResponse) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use AppendLogResponse.ProtoReflect.Descriptor instead.
-func (*AppendLogResponse) Descriptor() ([]byte, []int) {
+// Deprecated: Use StreamLogsResponse.ProtoReflect.Descriptor instead.
+func (*StreamLogsResponse) Descriptor() ([]byte, []int) {
 	return file_orbit_proto_rawDescGZIP(), []int{16}
+}
+
+func (x *StreamLogsResponse) GetChunksPersisted() int32 {
+	if x != nil {
+		return x.ChunksPersisted
+	}
+	return 0
 }
 
 var File_orbit_proto protoreflect.FileDescriptor
@@ -1051,19 +1067,22 @@ const file_orbit_proto_rawDesc = "" +
 	"\texit_code\x18\x05 \x01(\x05R\bexitCode\x12#\n" +
 	"\rerror_message\x18\x06 \x01(\tR\ferrorMessage\x12\x17\n" +
 	"\alog_ref\x18\a \x01(\tR\x06logRef\"\x16\n" +
-	"\x14ReportResultResponse\"N\n" +
-	"\x10AppendLogRequest\x12\x1d\n" +
+	"\x14ReportResultResponse\"O\n" +
+	"\bLogChunk\x12\x1d\n" +
 	"\n" +
-	"attempt_id\x18\x01 \x01(\tR\tattemptId\x12\x1b\n" +
-	"\tlog_chunk\x18\x02 \x01(\tR\blogChunk\"\x13\n" +
-	"\x11AppendLogResponse2\xe0\x03\n" +
+	"attempt_id\x18\x01 \x01(\tR\tattemptId\x12\x12\n" +
+	"\x04data\x18\x02 \x01(\tR\x04data\x12\x10\n" +
+	"\x03seq\x18\x03 \x01(\x03R\x03seq\"?\n" +
+	"\x12StreamLogsResponse\x12)\n" +
+	"\x10chunks_persisted\x18\x01 \x01(\x05R\x0fchunksPersisted2\xdc\x03\n" +
 	"\rWorkerService\x12S\n" +
 	"\x0eRegisterWorker\x12\x1f.orbit.v1.RegisterWorkerRequest\x1a .orbit.v1.RegisterWorkerResponse\x12Y\n" +
 	"\x10UnregisterWorker\x12!.orbit.v1.UnregisterWorkerRequest\x1a\".orbit.v1.UnregisterWorkerResponse\x12D\n" +
 	"\tLeaseTask\x12\x1a.orbit.v1.LeaseTaskRequest\x1a\x1b.orbit.v1.LeaseTaskResponse\x12D\n" +
 	"\tHeartbeat\x12\x1a.orbit.v1.HeartbeatRequest\x1a\x1b.orbit.v1.HeartbeatResponse\x12M\n" +
-	"\fReportResult\x12\x1d.orbit.v1.ReportResultRequest\x1a\x1e.orbit.v1.ReportResultResponse\x12D\n" +
-	"\tAppendLog\x12\x1a.orbit.v1.AppendLogRequest\x1a\x1b.orbit.v1.AppendLogResponseB0Z.github.com/manas-33/orbit/gen/orbit/v1;orbitv1b\x06proto3"
+	"\fReportResult\x12\x1d.orbit.v1.ReportResultRequest\x1a\x1e.orbit.v1.ReportResultResponse\x12@\n" +
+	"\n" +
+	"StreamLogs\x12\x12.orbit.v1.LogChunk\x1a\x1c.orbit.v1.StreamLogsResponse(\x01B0Z.github.com/manas-33/orbit/gen/orbit/v1;orbitv1b\x06proto3"
 
 var (
 	file_orbit_proto_rawDescOnce sync.Once
@@ -1094,8 +1113,8 @@ var file_orbit_proto_goTypes = []any{
 	(*HeartbeatResponse)(nil),        // 12: orbit.v1.HeartbeatResponse
 	(*ReportResultRequest)(nil),      // 13: orbit.v1.ReportResultRequest
 	(*ReportResultResponse)(nil),     // 14: orbit.v1.ReportResultResponse
-	(*AppendLogRequest)(nil),         // 15: orbit.v1.AppendLogRequest
-	(*AppendLogResponse)(nil),        // 16: orbit.v1.AppendLogResponse
+	(*LogChunk)(nil),                 // 15: orbit.v1.LogChunk
+	(*StreamLogsResponse)(nil),       // 16: orbit.v1.StreamLogsResponse
 	nil,                              // 17: orbit.v1.JobSpec.EnvEntry
 }
 var file_orbit_proto_depIdxs = []int32{
@@ -1110,13 +1129,13 @@ var file_orbit_proto_depIdxs = []int32{
 	9,  // 8: orbit.v1.WorkerService.LeaseTask:input_type -> orbit.v1.LeaseTaskRequest
 	11, // 9: orbit.v1.WorkerService.Heartbeat:input_type -> orbit.v1.HeartbeatRequest
 	13, // 10: orbit.v1.WorkerService.ReportResult:input_type -> orbit.v1.ReportResultRequest
-	15, // 11: orbit.v1.WorkerService.AppendLog:input_type -> orbit.v1.AppendLogRequest
+	15, // 11: orbit.v1.WorkerService.StreamLogs:input_type -> orbit.v1.LogChunk
 	6,  // 12: orbit.v1.WorkerService.RegisterWorker:output_type -> orbit.v1.RegisterWorkerResponse
 	8,  // 13: orbit.v1.WorkerService.UnregisterWorker:output_type -> orbit.v1.UnregisterWorkerResponse
 	10, // 14: orbit.v1.WorkerService.LeaseTask:output_type -> orbit.v1.LeaseTaskResponse
 	12, // 15: orbit.v1.WorkerService.Heartbeat:output_type -> orbit.v1.HeartbeatResponse
 	14, // 16: orbit.v1.WorkerService.ReportResult:output_type -> orbit.v1.ReportResultResponse
-	16, // 17: orbit.v1.WorkerService.AppendLog:output_type -> orbit.v1.AppendLogResponse
+	16, // 17: orbit.v1.WorkerService.StreamLogs:output_type -> orbit.v1.StreamLogsResponse
 	12, // [12:18] is the sub-list for method output_type
 	6,  // [6:12] is the sub-list for method input_type
 	6,  // [6:6] is the sub-list for extension type_name

@@ -12,8 +12,8 @@ PostgreSQL is the single source of truth for the job queue, worker leases, and a
   workers, reclaims stale leases, and retries failed or stalled jobs with configurable backoff.
 - **Isolated, polyglot task execution** — every task runs in a CPU- and memory-limited Docker
   container, so anything that ships as an image just works.
-- **Typed gRPC control plane** — registration, leasing, heartbeats, result reporting, and log
-  shipping between the Go scheduler and Python workers.
+- **Typed gRPC control plane** — registration, leasing, heartbeats, result reporting, and live
+  log streaming (client-streaming RPC) between the Go scheduler and Python workers.
 - **Full attempt history** — every attempt records its worker, exit code, error, and log
   reference for audit trails and post-mortems.
 

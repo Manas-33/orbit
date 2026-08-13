@@ -89,12 +89,15 @@ message ReportResultRequest {
 
 message ReportResultResponse {}
 
-message AppendLogRequest {
+message LogChunk {
   string attempt_id = 1;
-  string log_chunk = 2;
+  string data = 2;
+  int64 seq = 3;
 }
 
-message AppendLogResponse {}
+message StreamLogsResponse {
+  int32 chunks_persisted = 1;
+}
 
 service WorkerService {
   rpc RegisterWorker(RegisterWorkerRequest) returns (RegisterWorkerResponse);
@@ -102,5 +105,5 @@ service WorkerService {
   rpc LeaseTask(LeaseTaskRequest) returns (LeaseTaskResponse);
   rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
   rpc ReportResult(ReportResultRequest) returns (ReportResultResponse);
-  rpc AppendLog(AppendLogRequest) returns (AppendLogResponse);
+  rpc StreamLogs(stream LogChunk) returns (StreamLogsResponse);
 }

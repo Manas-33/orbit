@@ -115,34 +115,54 @@ class OrbitWorker:
                 job_id=lease.job_id,
             )
         try:
-            result = self.executor.run_task(lease)
-            self._send_logs(lease.attempt_id, result.log_ref)
+            try:
+                container = self.executor.start(lease)
+            except Exception as exc:  # noqa: BLE001
+                self._report_result(lease, "failed", 1, str(exc))
+                return
+
+            # Enforce the job timeout by stopping the container, which also ends the
+            # live log stream below.
+            timer = None
+            timeout = lease.spec.timeout_seconds
+            if timeout and timeout > 0:
+                timer = threading.Timer(timeout, self.executor.stop_container, args=(container,))
+                timer.start()
+            try:
+                # Blocks, streaming log chunks to the scheduler as the container
+                # produces them, until the container stops.
+                self.stub.StreamLogs(self._log_chunks(lease.attempt_id, container))
+            except grpc.RpcError:
+                pass
+            finally:
+                if timer is not None:
+                    timer.cancel()
+
+            result = self.executor.finish(lease, container)
+            self._report_result(lease, result.terminal_state, result.exit_code, result.error_message)
+        finally:
+            with self.active_lock:
+                self.active_attempts.pop(lease.attempt_id, None)
+
+    def _log_chunks(self, attempt_id: str, container):
+        for seq, data in enumerate(self.executor.follow_logs(container)):
+            if data:
+                yield orbit_pb2.LogChunk(attempt_id=attempt_id, data=data, seq=seq)
+
+    def _report_result(self, lease, terminal_state: str, exit_code: int, error_message: str = "") -> None:
+        try:
             self.stub.ReportResult(
                 orbit_pb2.ReportResultRequest(
                     worker_id=self.worker_id,
                     attempt_id=lease.attempt_id,
                     job_id=lease.job_id,
-                    terminal_state=result.terminal_state,
-                    exit_code=result.exit_code,
-                    error_message=result.error_message,
-                    log_ref=result.log_ref,
+                    terminal_state=terminal_state,
+                    exit_code=exit_code,
+                    error_message=error_message,
+                    log_ref="",
                 )
             )
         except grpc.RpcError:
-            pass
-        finally:
-            with self.active_lock:
-                self.active_attempts.pop(lease.attempt_id, None)
-
-    def _send_logs(self, attempt_id: str, log_ref: str) -> None:
-        if not log_ref:
-            return
-        try:
-            with open(log_ref, "r", encoding="utf-8") as handle:
-                content = handle.read()
-            if content:
-                self.stub.AppendLog(orbit_pb2.AppendLogRequest(attempt_id=attempt_id, log_chunk=content))
-        except OSError:
             pass
 
     def _cancel_attempt(self, attempt_id: str) -> None:

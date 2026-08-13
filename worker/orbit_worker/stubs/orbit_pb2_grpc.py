@@ -59,10 +59,10 @@ class WorkerServiceStub(object):
                 request_serializer=orbit__pb2.ReportResultRequest.SerializeToString,
                 response_deserializer=orbit__pb2.ReportResultResponse.FromString,
                 _registered_method=True)
-        self.AppendLog = channel.unary_unary(
-                '/orbit.v1.WorkerService/AppendLog',
-                request_serializer=orbit__pb2.AppendLogRequest.SerializeToString,
-                response_deserializer=orbit__pb2.AppendLogResponse.FromString,
+        self.StreamLogs = channel.stream_unary(
+                '/orbit.v1.WorkerService/StreamLogs',
+                request_serializer=orbit__pb2.LogChunk.SerializeToString,
+                response_deserializer=orbit__pb2.StreamLogsResponse.FromString,
                 _registered_method=True)
 
 
@@ -99,7 +99,7 @@ class WorkerServiceServicer(object):
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
-    def AppendLog(self, request, context):
+    def StreamLogs(self, request_iterator, context):
         """Missing associated documentation comment in .proto file."""
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -133,10 +133,10 @@ def add_WorkerServiceServicer_to_server(servicer, server):
                     request_deserializer=orbit__pb2.ReportResultRequest.FromString,
                     response_serializer=orbit__pb2.ReportResultResponse.SerializeToString,
             ),
-            'AppendLog': grpc.unary_unary_rpc_method_handler(
-                    servicer.AppendLog,
-                    request_deserializer=orbit__pb2.AppendLogRequest.FromString,
-                    response_serializer=orbit__pb2.AppendLogResponse.SerializeToString,
+            'StreamLogs': grpc.stream_unary_rpc_method_handler(
+                    servicer.StreamLogs,
+                    request_deserializer=orbit__pb2.LogChunk.FromString,
+                    response_serializer=orbit__pb2.StreamLogsResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -285,7 +285,7 @@ class WorkerService(object):
             _registered_method=True)
 
     @staticmethod
-    def AppendLog(request,
+    def StreamLogs(request_iterator,
             target,
             options=(),
             channel_credentials=None,
@@ -295,12 +295,12 @@ class WorkerService(object):
             wait_for_ready=None,
             timeout=None,
             metadata=None):
-        return grpc.experimental.unary_unary(
-            request,
+        return grpc.experimental.stream_unary(
+            request_iterator,
             target,
-            '/orbit.v1.WorkerService/AppendLog',
-            orbit__pb2.AppendLogRequest.SerializeToString,
-            orbit__pb2.AppendLogResponse.FromString,
+            '/orbit.v1.WorkerService/StreamLogs',
+            orbit__pb2.LogChunk.SerializeToString,
+            orbit__pb2.StreamLogsResponse.FromString,
             options,
             channel_credentials,
             insecure,

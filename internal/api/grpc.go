@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"time"
 
@@ -154,13 +155,25 @@ func (s *WorkerGRPCServer) ReportResult(ctx context.Context, request *orbitv1.Re
 	return &orbitv1.ReportResultResponse{}, nil
 }
 
-func (s *WorkerGRPCServer) AppendLog(ctx context.Context, request *orbitv1.AppendLogRequest) (*orbitv1.AppendLogResponse, error) {
-	if request.GetAttemptId() == "" || request.GetLogChunk() == "" {
-		return &orbitv1.AppendLogResponse{}, nil
+// StreamLogs receives a worker's live log chunks for an attempt and persists each
+// one as it arrives, so logs are queryable while the task is still running.
+func (s *WorkerGRPCServer) StreamLogs(stream orbitv1.WorkerService_StreamLogsServer) error {
+	var persisted int32
+	for {
+		chunk, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			return stream.SendAndClose(&orbitv1.StreamLogsResponse{ChunksPersisted: persisted})
+		}
+		if err != nil {
+			return status.Error(codes.Internal, err.Error())
+		}
+		if chunk.GetAttemptId() == "" || chunk.GetData() == "" {
+			continue
+		}
+		if err := s.repo.AppendLog(stream.Context(), chunk.GetAttemptId(), chunk.GetData(), s.maxLogRows); err != nil {
+			s.log.Warn("failed to append log chunk", "attempt_id", chunk.GetAttemptId(), "error", err)
+			return status.Error(codes.Internal, err.Error())
+		}
+		persisted++
 	}
-	if err := s.repo.AppendLog(ctx, request.GetAttemptId(), request.GetLogChunk(), s.maxLogRows); err != nil {
-		s.log.Warn("failed to append logs", "attempt_id", request.GetAttemptId(), "error", err)
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-	return &orbitv1.AppendLogResponse{}, nil
 }

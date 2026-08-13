@@ -24,7 +24,7 @@ const (
 	WorkerService_LeaseTask_FullMethodName        = "/orbit.v1.WorkerService/LeaseTask"
 	WorkerService_Heartbeat_FullMethodName        = "/orbit.v1.WorkerService/Heartbeat"
 	WorkerService_ReportResult_FullMethodName     = "/orbit.v1.WorkerService/ReportResult"
-	WorkerService_AppendLog_FullMethodName        = "/orbit.v1.WorkerService/AppendLog"
+	WorkerService_StreamLogs_FullMethodName       = "/orbit.v1.WorkerService/StreamLogs"
 )
 
 // WorkerServiceClient is the client API for WorkerService service.
@@ -36,7 +36,7 @@ type WorkerServiceClient interface {
 	LeaseTask(ctx context.Context, in *LeaseTaskRequest, opts ...grpc.CallOption) (*LeaseTaskResponse, error)
 	Heartbeat(ctx context.Context, in *HeartbeatRequest, opts ...grpc.CallOption) (*HeartbeatResponse, error)
 	ReportResult(ctx context.Context, in *ReportResultRequest, opts ...grpc.CallOption) (*ReportResultResponse, error)
-	AppendLog(ctx context.Context, in *AppendLogRequest, opts ...grpc.CallOption) (*AppendLogResponse, error)
+	StreamLogs(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[LogChunk, StreamLogsResponse], error)
 }
 
 type workerServiceClient struct {
@@ -97,15 +97,18 @@ func (c *workerServiceClient) ReportResult(ctx context.Context, in *ReportResult
 	return out, nil
 }
 
-func (c *workerServiceClient) AppendLog(ctx context.Context, in *AppendLogRequest, opts ...grpc.CallOption) (*AppendLogResponse, error) {
+func (c *workerServiceClient) StreamLogs(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[LogChunk, StreamLogsResponse], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(AppendLogResponse)
-	err := c.cc.Invoke(ctx, WorkerService_AppendLog_FullMethodName, in, out, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &WorkerService_ServiceDesc.Streams[0], WorkerService_StreamLogs_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
-	return out, nil
+	x := &grpc.GenericClientStream[LogChunk, StreamLogsResponse]{ClientStream: stream}
+	return x, nil
 }
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type WorkerService_StreamLogsClient = grpc.ClientStreamingClient[LogChunk, StreamLogsResponse]
 
 // WorkerServiceServer is the server API for WorkerService service.
 // All implementations must embed UnimplementedWorkerServiceServer
@@ -116,7 +119,7 @@ type WorkerServiceServer interface {
 	LeaseTask(context.Context, *LeaseTaskRequest) (*LeaseTaskResponse, error)
 	Heartbeat(context.Context, *HeartbeatRequest) (*HeartbeatResponse, error)
 	ReportResult(context.Context, *ReportResultRequest) (*ReportResultResponse, error)
-	AppendLog(context.Context, *AppendLogRequest) (*AppendLogResponse, error)
+	StreamLogs(grpc.ClientStreamingServer[LogChunk, StreamLogsResponse]) error
 	mustEmbedUnimplementedWorkerServiceServer()
 }
 
@@ -142,8 +145,8 @@ func (UnimplementedWorkerServiceServer) Heartbeat(context.Context, *HeartbeatReq
 func (UnimplementedWorkerServiceServer) ReportResult(context.Context, *ReportResultRequest) (*ReportResultResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ReportResult not implemented")
 }
-func (UnimplementedWorkerServiceServer) AppendLog(context.Context, *AppendLogRequest) (*AppendLogResponse, error) {
-	return nil, status.Errorf(codes.Unimplemented, "method AppendLog not implemented")
+func (UnimplementedWorkerServiceServer) StreamLogs(grpc.ClientStreamingServer[LogChunk, StreamLogsResponse]) error {
+	return status.Errorf(codes.Unimplemented, "method StreamLogs not implemented")
 }
 func (UnimplementedWorkerServiceServer) mustEmbedUnimplementedWorkerServiceServer() {}
 func (UnimplementedWorkerServiceServer) testEmbeddedByValue()                       {}
@@ -256,23 +259,12 @@ func _WorkerService_ReportResult_Handler(srv interface{}, ctx context.Context, d
 	return interceptor(ctx, in, info, handler)
 }
 
-func _WorkerService_AppendLog_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(AppendLogRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(WorkerServiceServer).AppendLog(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: WorkerService_AppendLog_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(WorkerServiceServer).AppendLog(ctx, req.(*AppendLogRequest))
-	}
-	return interceptor(ctx, in, info, handler)
+func _WorkerService_StreamLogs_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(WorkerServiceServer).StreamLogs(&grpc.GenericServerStream[LogChunk, StreamLogsResponse]{ServerStream: stream})
 }
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type WorkerService_StreamLogsServer = grpc.ClientStreamingServer[LogChunk, StreamLogsResponse]
 
 // WorkerService_ServiceDesc is the grpc.ServiceDesc for WorkerService service.
 // It's only intended for direct use with grpc.RegisterService,
@@ -301,11 +293,13 @@ var WorkerService_ServiceDesc = grpc.ServiceDesc{
 			MethodName: "ReportResult",
 			Handler:    _WorkerService_ReportResult_Handler,
 		},
+	},
+	Streams: []grpc.StreamDesc{
 		{
-			MethodName: "AppendLog",
-			Handler:    _WorkerService_AppendLog_Handler,
+			StreamName:    "StreamLogs",
+			Handler:       _WorkerService_StreamLogs_Handler,
+			ClientStreams: true,
 		},
 	},
-	Streams:  []grpc.StreamDesc{},
 	Metadata: "orbit.proto",
 }
