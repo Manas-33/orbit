@@ -12,19 +12,22 @@ import (
 
 	"github.com/manas-33/orbit/internal/domain"
 	"github.com/manas-33/orbit/internal/persistence"
+	"github.com/manas-33/orbit/internal/service"
 )
 
 type HTTPServer struct {
 	log    *slog.Logger
 	repo   *persistence.Repository
+	hub    *service.DispatchHub
 	apiKey string
 	mux    *http.ServeMux
 }
 
-func NewHTTPServer(logger *slog.Logger, repo *persistence.Repository, apiKey string) *HTTPServer {
+func NewHTTPServer(logger *slog.Logger, repo *persistence.Repository, apiKey string, hub *service.DispatchHub) *HTTPServer {
 	server := &HTTPServer{
 		log:    logger,
 		repo:   repo,
+		hub:    hub,
 		apiKey: apiKey,
 		mux:    http.NewServeMux(),
 	}
@@ -67,6 +70,7 @@ func (s *HTTPServer) handleJobs(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, err)
 			return
 		}
+		s.hub.Signal() // wake a parked worker to pick up the new job
 		writeJSON(w, http.StatusCreated, job)
 	case http.MethodGet:
 		limit := 50

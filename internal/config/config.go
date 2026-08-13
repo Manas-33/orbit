@@ -14,6 +14,7 @@ type Config struct {
 	HeartbeatTTL      time.Duration
 	ReaperInterval    time.Duration
 	DispatchInterval  time.Duration
+	DispatchWait      time.Duration
 	LeaseDuration     time.Duration
 	MaxLogsPerAttempt int
 }
@@ -27,6 +28,7 @@ func Load() Config {
 		HeartbeatTTL:      mustDuration("ORBIT_HEARTBEAT_TTL", "20s"),
 		ReaperInterval:    mustDuration("ORBIT_REAPER_INTERVAL", "10s"),
 		DispatchInterval:  mustDuration("ORBIT_DISPATCH_INTERVAL", "2s"),
+		DispatchWait:      mustDuration("ORBIT_DISPATCH_WAIT", "2s"),
 		LeaseDuration:     mustDuration("ORBIT_LEASE_DURATION", "30s"),
 		MaxLogsPerAttempt: mustInt("ORBIT_MAX_LOG_ROWS_PER_ATTEMPT", 500),
 	}

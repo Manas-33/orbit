@@ -9,10 +9,10 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/manas-33/orbit/internal/domain"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/manas-33/orbit/internal/domain"
 )
 
 var ErrNotFound = errors.New("not found")
@@ -539,17 +539,9 @@ func (r *Repository) ReapStaleWorkers(ctx context.Context, heartbeatTTL time.Dur
 			return nil, err
 		}
 
-		type staleAttempt struct {
-			attemptID       string
-			jobID           string
-			attemptNumber   int32
-			maxAttempts     int32
-			backoffSeconds  int32
-			cancelRequested bool
-		}
-		var attempts []staleAttempt
+		var attempts []failedAttempt
 		for attemptRows.Next() {
-			var item staleAttempt
+			var item failedAttempt
 			if err := attemptRows.Scan(&item.attemptID, &item.jobID, &item.attemptNumber, &item.maxAttempts, &item.backoffSeconds, &item.cancelRequested); err != nil {
 				attemptRows.Close()
 				return nil, err
@@ -563,37 +555,7 @@ func (r *Repository) ReapStaleWorkers(ctx context.Context, heartbeatTTL time.Dur
 		attemptRows.Close()
 
 		for _, attempt := range attempts {
-			if _, err := tx.Exec(ctx, `
-				UPDATE job_attempts
-				SET state = 'failed', error_message = 'worker heartbeat lost', finished_at = NOW()
-				WHERE id = $1 AND state = 'processing'
-			`, attempt.attemptID); err != nil {
-				return nil, err
-			}
-
-			switch {
-			case attempt.cancelRequested:
-				_, err = tx.Exec(ctx, `
-					UPDATE jobs
-					SET state = 'cancelled', completed_at = NOW(), last_error = 'cancelled after worker heartbeat lost'
-					WHERE id = $1
-				`, attempt.jobID)
-			case attempt.attemptNumber < attempt.maxAttempts:
-				_, err = tx.Exec(ctx, `
-					UPDATE jobs
-					SET state = 'retrying',
-						last_error = 'worker heartbeat lost',
-						next_run_at = NOW() + $2::interval
-					WHERE id = $1
-				`, attempt.jobID, durationToInterval(time.Duration(attempt.backoffSeconds)*time.Second))
-			default:
-				_, err = tx.Exec(ctx, `
-					UPDATE jobs
-					SET state = 'failed', completed_at = NOW(), last_error = 'worker heartbeat lost'
-					WHERE id = $1
-				`, attempt.jobID)
-			}
-			if err != nil {
+			if err := advanceAfterFailedAttempt(ctx, tx, attempt, "worker heartbeat lost"); err != nil {
 				return nil, err
 			}
 		}
@@ -603,6 +565,112 @@ func (r *Repository) ReapStaleWorkers(ctx context.Context, heartbeatTTL time.Dur
 		return nil, err
 	}
 	return staleWorkers, nil
+}
+
+// failedAttempt carries the fields needed to fail an in-flight attempt and advance
+// its job. Shared by ReapStaleWorkers (whole dead worker) and ExpireStaleLeases
+// (a single expired lease).
+type failedAttempt struct {
+	attemptID       string
+	jobID           string
+	attemptNumber   int32
+	maxAttempts     int32
+	backoffSeconds  int32
+	cancelRequested bool
+}
+
+// advanceAfterFailedAttempt marks a processing attempt as failed and transitions
+// its job: cancelled if cancellation was requested, retrying (with backoff) while
+// attempts remain, otherwise failed. Runs inside the caller's transaction; the
+// job UPDATEs are guarded on `state = 'processing'` so a concurrent ReportResult
+// can never be clobbered.
+func advanceAfterFailedAttempt(ctx context.Context, tx pgx.Tx, a failedAttempt, reason string) error {
+	if _, err := tx.Exec(ctx, `
+		UPDATE job_attempts
+		SET state = 'failed', error_message = $2, finished_at = NOW()
+		WHERE id = $1 AND state = 'processing'
+	`, a.attemptID, reason); err != nil {
+		return err
+	}
+
+	switch {
+	case a.cancelRequested:
+		_, err := tx.Exec(ctx, `
+			UPDATE jobs
+			SET state = 'cancelled', completed_at = NOW(), last_error = $2
+			WHERE id = $1 AND state = 'processing'
+		`, a.jobID, "cancelled after "+reason)
+		return err
+	case a.attemptNumber < a.maxAttempts:
+		_, err := tx.Exec(ctx, `
+			UPDATE jobs
+			SET state = 'retrying', last_error = $2, next_run_at = NOW() + $3::interval
+			WHERE id = $1 AND state = 'processing'
+		`, a.jobID, reason, durationToInterval(time.Duration(a.backoffSeconds)*time.Second))
+		return err
+	default:
+		_, err := tx.Exec(ctx, `
+			UPDATE jobs
+			SET state = 'failed', completed_at = NOW(), last_error = $2
+			WHERE id = $1 AND state = 'processing'
+		`, a.jobID, reason)
+		return err
+	}
+}
+
+// ExpireStaleLeases reclaims individual attempts whose lease has passed
+// `lease_expires_at`, even when the owning worker is otherwise alive — a mechanism
+// distinct from whole-worker reaping. Each expired attempt is failed and its job
+// advanced (retry/fail/cancel); the reclaimed attempt IDs are returned. The
+// worker's `running_tasks` is intentionally left to self-heal on the next
+// heartbeat (or a full reap), which avoids a lock cycle with RecordHeartbeat.
+func (r *Repository) ExpireStaleLeases(ctx context.Context) ([]string, error) {
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	rows, err := tx.Query(ctx, `
+		SELECT a.id, a.job_id, a.attempt_number,
+			j.retry_max_attempts, j.retry_backoff_seconds, j.cancel_requested
+		FROM job_attempts a
+		JOIN jobs j ON j.id = a.job_id
+		WHERE a.state = 'processing'
+			AND a.lease_expires_at < NOW()
+		FOR UPDATE OF a SKIP LOCKED
+	`)
+	if err != nil {
+		return nil, err
+	}
+
+	var expired []failedAttempt
+	for rows.Next() {
+		var a failedAttempt
+		if err := rows.Scan(&a.attemptID, &a.jobID, &a.attemptNumber, &a.maxAttempts, &a.backoffSeconds, &a.cancelRequested); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		expired = append(expired, a)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	reclaimed := make([]string, 0, len(expired))
+	for _, a := range expired {
+		if err := advanceAfterFailedAttempt(ctx, tx, a, "lease expired"); err != nil {
+			return nil, err
+		}
+		reclaimed = append(reclaimed, a.attemptID)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return reclaimed, nil
 }
 
 func defaultEnv(input map[string]string) map[string]string {

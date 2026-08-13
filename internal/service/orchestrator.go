@@ -11,15 +11,17 @@ import (
 type Orchestrator struct {
 	repo            *persistence.Repository
 	log             *slog.Logger
+	hub             *DispatchHub
 	dispatchEvery   time.Duration
 	reapEvery       time.Duration
 	heartbeatExpiry time.Duration
 }
 
-func NewOrchestrator(repo *persistence.Repository, logger *slog.Logger, dispatchEvery, reapEvery, heartbeatExpiry time.Duration) *Orchestrator {
+func NewOrchestrator(repo *persistence.Repository, logger *slog.Logger, dispatchEvery, reapEvery, heartbeatExpiry time.Duration, hub *DispatchHub) *Orchestrator {
 	return &Orchestrator{
 		repo:            repo,
 		log:             logger,
+		hub:             hub,
 		dispatchEvery:   dispatchEvery,
 		reapEvery:       reapEvery,
 		heartbeatExpiry: heartbeatExpiry,
@@ -28,18 +30,29 @@ func NewOrchestrator(repo *persistence.Repository, logger *slog.Logger, dispatch
 
 func (o *Orchestrator) Run(ctx context.Context) {
 	go o.runLoop(ctx, "dispatcher", o.dispatchEvery, func(ctx context.Context) error {
-		// Leasing is pull-based: workers claim jobs in LeaseTask via
-		// SELECT ... FOR UPDATE SKIP LOCKED, so the dispatch tick has no push
-		// work of its own.
+		// Periodic safety-net wake-up: nudges any long-polling workers to re-check
+		// the queue even if a Signal was missed (e.g. a retry became due on its own).
+		o.hub.Signal()
 		return nil
 	})
 
 	go o.runLoop(ctx, "reaper", o.reapEvery, func(ctx context.Context) error {
 		staleWorkers, err := o.repo.ReapStaleWorkers(ctx, o.heartbeatExpiry)
-		if err == nil && len(staleWorkers) > 0 {
+		if err != nil {
+			return err
+		}
+		if len(staleWorkers) > 0 {
 			o.log.Warn("reaped stale workers", "count", len(staleWorkers), "workers", staleWorkers)
 		}
-		return err
+
+		expired, err := o.repo.ExpireStaleLeases(ctx)
+		if err != nil {
+			return err
+		}
+		if len(expired) > 0 {
+			o.log.Warn("reclaimed expired leases", "count", len(expired), "attempts", expired)
+		}
+		return nil
 	})
 }
 

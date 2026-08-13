@@ -239,3 +239,57 @@ func TestChaosNoLostJobs(t *testing.T) {
 	require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM job_attempts WHERE state = 'processing'`).Scan(&stuck))
 	require.Zerof(t, stuck, "found %d attempts stuck in processing", stuck)
 }
+
+// TestExpireStaleLeasesReclaimsHungAttempt proves the lease-expiry sweep is a
+// mechanism distinct from whole-worker reaping: an attempt held past its lease is
+// reclaimed and its job requeued, while the worker itself stays active (it is never
+// reaped for a missed heartbeat here).
+func TestExpireStaleLeasesReclaimsHungAttempt(t *testing.T) {
+	pool, cleanup := newTestDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	repo := persistence.NewRepository(pool, 100*time.Millisecond) // very short lease
+
+	created, err := repo.CreateJob(ctx, domain.CreateJobRequest{
+		Image:          "alpine:3.20",
+		Command:        []string{"true"},
+		TimeoutSeconds: 30,
+		RetryPolicy:    domain.RetryPolicy{MaxAttempts: 3, BackoffSeconds: 1},
+	})
+	require.NoError(t, err)
+
+	w, err := repo.RegisterWorker(ctx, "hung-worker", 1, "api-key")
+	require.NoError(t, err)
+
+	attempt, job, err := repo.LeaseJob(ctx, w.ID)
+	require.NoError(t, err)
+	require.NotNil(t, attempt)
+	require.Equal(t, created.ID, job.ID)
+
+	// Let the lease expire without any reaping of the worker.
+	time.Sleep(200 * time.Millisecond)
+
+	reclaimed, err := repo.ExpireStaleLeases(ctx)
+	require.NoError(t, err)
+	require.Contains(t, reclaimed, attempt.ID, "expired lease should be reclaimed")
+
+	// Attempt is failed; job is back to retrying (attempts remain).
+	var attemptState string
+	require.NoError(t, pool.QueryRow(ctx, `SELECT state FROM job_attempts WHERE id = $1`, attempt.ID).Scan(&attemptState))
+	require.Equal(t, "failed", attemptState)
+
+	j, err := repo.GetJob(ctx, created.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.JobStateRetrying, j.State)
+
+	// The worker was NOT reaped — this is lease expiry, not worker death.
+	var workerStatus string
+	require.NoError(t, pool.QueryRow(ctx, `SELECT status FROM workers WHERE id = $1`, w.ID).Scan(&workerStatus))
+	require.Equal(t, "active", workerStatus)
+
+	// A second sweep finds nothing left to reclaim.
+	reclaimed2, err := repo.ExpireStaleLeases(ctx)
+	require.NoError(t, err)
+	require.Empty(t, reclaimed2)
+}

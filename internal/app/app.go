@@ -10,12 +10,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	orbitv1 "github.com/manas-33/orbit/gen/orbit/v1"
 	"github.com/manas-33/orbit/internal/api"
 	"github.com/manas-33/orbit/internal/config"
 	"github.com/manas-33/orbit/internal/persistence"
 	"github.com/manas-33/orbit/internal/service"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/reflection"
 )
@@ -31,12 +31,13 @@ func Run(cfg config.Config, logger *slog.Logger) error {
 	defer dbpool.Close()
 
 	repo := persistence.NewRepository(dbpool, cfg.LeaseDuration)
-	orchestrator := service.NewOrchestrator(repo, logger, cfg.DispatchInterval, cfg.ReaperInterval, cfg.HeartbeatTTL)
+	hub := service.NewDispatchHub()
+	orchestrator := service.NewOrchestrator(repo, logger, cfg.DispatchInterval, cfg.ReaperInterval, cfg.HeartbeatTTL, hub)
 	orchestrator.Run(ctx)
 
 	httpServer := &http.Server{
 		Addr:              cfg.HTTPAddr,
-		Handler:           api.NewHTTPServer(logger, repo, cfg.APIKey).Handler(),
+		Handler:           api.NewHTTPServer(logger, repo, cfg.APIKey, hub).Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
@@ -48,6 +49,8 @@ func Run(cfg config.Config, logger *slog.Logger) error {
 		int32(cfg.HeartbeatTTL.Seconds()/2),
 		int32(cfg.DispatchInterval.Milliseconds()),
 		cfg.MaxLogsPerAttempt,
+		hub,
+		cfg.DispatchWait,
 	))
 	reflection.Register(grpcServer)
 

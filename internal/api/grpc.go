@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"time"
 
 	orbitv1 "github.com/manas-33/orbit/gen/orbit/v1"
 	"github.com/manas-33/orbit/internal/domain"
 	"github.com/manas-33/orbit/internal/persistence"
+	"github.com/manas-33/orbit/internal/service"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -16,20 +18,24 @@ type WorkerGRPCServer struct {
 	orbitv1.UnimplementedWorkerServiceServer
 	log             *slog.Logger
 	repo            *persistence.Repository
+	hub             *service.DispatchHub
 	apiKey          string
 	heartbeatSecs   int32
 	leasePollMillis int32
 	maxLogRows      int
+	dispatchWait    time.Duration
 }
 
-func NewWorkerGRPCServer(logger *slog.Logger, repo *persistence.Repository, apiKey string, heartbeatSecs, leasePollMillis int32, maxLogRows int) *WorkerGRPCServer {
+func NewWorkerGRPCServer(logger *slog.Logger, repo *persistence.Repository, apiKey string, heartbeatSecs, leasePollMillis int32, maxLogRows int, hub *service.DispatchHub, dispatchWait time.Duration) *WorkerGRPCServer {
 	return &WorkerGRPCServer{
 		log:             logger,
 		repo:            repo,
+		hub:             hub,
 		apiKey:          apiKey,
 		heartbeatSecs:   heartbeatSecs,
 		leasePollMillis: leasePollMillis,
 		maxLogRows:      maxLogRows,
+		dispatchWait:    dispatchWait,
 	}
 }
 
@@ -75,7 +81,20 @@ func (s *WorkerGRPCServer) LeaseTask(ctx context.Context, request *orbitv1.Lease
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	if attempt == nil || job == nil {
-		return &orbitv1.LeaseTaskResponse{}, nil
+		// No work right now: park on the dispatch hub for a short window, then try
+		// once more. A newly created job or freed capacity wakes us immediately, so
+		// this replaces blind client polling with near-instant, event-driven leasing.
+		s.hub.Wait(ctx, s.dispatchWait)
+		attempt, job, err = s.repo.LeaseJob(ctx, request.GetWorkerId())
+		if err != nil {
+			if errors.Is(err, persistence.ErrNotFound) {
+				return nil, status.Error(codes.NotFound, err.Error())
+			}
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		if attempt == nil || job == nil {
+			return &orbitv1.LeaseTaskResponse{}, nil
+		}
 	}
 	return &orbitv1.LeaseTaskResponse{
 		Lease: &orbitv1.AttemptLease{
@@ -124,6 +143,7 @@ func (s *WorkerGRPCServer) ReportResult(ctx context.Context, request *orbitv1.Re
 	}); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
+	s.hub.Signal() // a worker freed capacity — wake a parked waiter
 	return &orbitv1.ReportResultResponse{}, nil
 }
 
