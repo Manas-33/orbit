@@ -30,14 +30,36 @@ class OrbitWorker:
         self.active_lock = threading.Lock()
         self.stop_event = threading.Event()
 
+    def _register_with_retry(self) -> orbit_pb2.RegisterWorkerResponse:
+        # On first boot the scheduler may not be reachable yet (e.g. Postgres is
+        # still initializing), so retry with capped exponential backoff instead
+        # of crashing the process. A rejected API key is fatal and not retried.
+        delay = 0.5
+        attempt = 0
+        while not self.stop_event.is_set():
+            attempt += 1
+            try:
+                return self.stub.RegisterWorker(
+                    orbit_pb2.RegisterWorkerRequest(
+                        hostname=self.config.hostname,
+                        capacity=self.config.capacity,
+                        api_key=self.config.api_key,
+                    )
+                )
+            except grpc.RpcError as exc:
+                if exc.code() == grpc.StatusCode.UNAUTHENTICATED:
+                    raise
+                print(
+                    f"[orbit-worker] registration attempt {attempt} failed "
+                    f"({exc.code().name}); retrying in {delay:.1f}s",
+                    flush=True,
+                )
+                self.stop_event.wait(delay)
+                delay = min(delay * 2, 10.0)
+        raise RuntimeError("worker stopped before registration succeeded")
+
     def run(self) -> None:
-        registration = self.stub.RegisterWorker(
-            orbit_pb2.RegisterWorkerRequest(
-                hostname=self.config.hostname,
-                capacity=self.config.capacity,
-                api_key=self.config.api_key,
-            )
-        )
+        registration = self._register_with_retry()
         self.worker_id = registration.worker.id
         heartbeat_interval = registration.heartbeat_interval_seconds or int(self.config.heartbeat_interval)
         lease_poll_ms = registration.lease_poll_interval_millis or self.config.lease_poll_interval_ms

@@ -1063,7 +1063,7 @@ const file_orbit_proto_rawDesc = "" +
 	"\tLeaseTask\x12\x1a.orbit.v1.LeaseTaskRequest\x1a\x1b.orbit.v1.LeaseTaskResponse\x12D\n" +
 	"\tHeartbeat\x12\x1a.orbit.v1.HeartbeatRequest\x1a\x1b.orbit.v1.HeartbeatResponse\x12M\n" +
 	"\fReportResult\x12\x1d.orbit.v1.ReportResultRequest\x1a\x1e.orbit.v1.ReportResultResponse\x12D\n" +
-	"\tAppendLog\x12\x1a.orbit.v1.AppendLogRequest\x1a\x1b.orbit.v1.AppendLogResponseB-Z+github.com/manas-33/orbit/gen/orbit/v1;orbitv1b\x06proto3"
+	"\tAppendLog\x12\x1a.orbit.v1.AppendLogRequest\x1a\x1b.orbit.v1.AppendLogResponseB0Z.github.com/manas-33/orbit/gen/orbit/v1;orbitv1b\x06proto3"
 
 var (
 	file_orbit_proto_rawDescOnce sync.Once
