@@ -137,6 +137,18 @@ func (s *HTTPServer) handleJobByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if len(parts) == 2 && r.Method == http.MethodGet {
+		switch parts[1] {
+		case "logs":
+			s.handleJobLogs(w, r, id)
+		case "attempts":
+			s.handleJobAttempts(w, r, id)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+		return
+	}
+
 	if len(parts) != 2 || r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
@@ -168,6 +180,48 @@ func (s *HTTPServer) handleJobByID(w http.ResponseWriter, r *http.Request) {
 	default:
 		w.WriteHeader(http.StatusNotFound)
 	}
+}
+
+// handleJobLogs returns a job's captured log chunks grouped by attempt.
+func (s *HTTPServer) handleJobLogs(w http.ResponseWriter, r *http.Request, id string) {
+	if _, err := s.repo.GetJob(r.Context(), id); err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, persistence.ErrNotFound) {
+			status = http.StatusNotFound
+		}
+		writeError(w, status, err)
+		return
+	}
+	logs, err := s.repo.JobLogs(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if logs == nil {
+		logs = []domain.AttemptLogs{}
+	}
+	writeJSON(w, http.StatusOK, logs)
+}
+
+// handleJobAttempts returns a job's per-attempt history.
+func (s *HTTPServer) handleJobAttempts(w http.ResponseWriter, r *http.Request, id string) {
+	if _, err := s.repo.GetJob(r.Context(), id); err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, persistence.ErrNotFound) {
+			status = http.StatusNotFound
+		}
+		writeError(w, status, err)
+		return
+	}
+	attempts, err := s.repo.JobAttempts(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if attempts == nil {
+		attempts = []domain.Attempt{}
+	}
+	writeJSON(w, http.StatusOK, attempts)
 }
 
 func (s *HTTPServer) handleWorkers(w http.ResponseWriter, r *http.Request) {

@@ -114,3 +114,10 @@ type CreateGraphRequest struct {
 	Nodes []GraphNode `json:"nodes"`
 	Edges []GraphEdge `json:"edges"`
 }
+
+// AttemptLogs groups a single attempt's captured log chunks in arrival order.
+type AttemptLogs struct {
+	AttemptID     string   `json:"attempt_id"`
+	AttemptNumber int32    `json:"attempt_number"`
+	Chunks        []string `json:"chunks"`
+}

@@ -266,6 +266,67 @@ func (r *Repository) ListJobs(ctx context.Context, state string, limit int) ([]d
 	return jobs, rows.Err()
 }
 
+// JobAttempts returns a job's attempts in order — the retry audit trail (worker,
+// exit code, error, timing per attempt).
+func (r *Repository) JobAttempts(ctx context.Context, jobID string) ([]domain.Attempt, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT id, job_id, worker_id, attempt_number, state, lease_expires_at, exit_code,
+			error_message, log_ref, started_at, finished_at
+		FROM job_attempts
+		WHERE job_id = $1
+		ORDER BY attempt_number ASC
+	`, jobID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var attempts []domain.Attempt
+	for rows.Next() {
+		attempt, err := scanAttempt(rows)
+		if err != nil {
+			return nil, err
+		}
+		attempts = append(attempts, attempt)
+	}
+	return attempts, rows.Err()
+}
+
+// JobLogs returns a job's captured log chunks grouped by attempt, each in arrival
+// order. Chunks are capped per attempt by the log-retention limit (AppendLog).
+func (r *Repository) JobLogs(ctx context.Context, jobID string) ([]domain.AttemptLogs, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT a.id, a.attempt_number, t.log_chunk
+		FROM job_attempts a
+		JOIN task_logs t ON t.attempt_id = a.id
+		WHERE a.job_id = $1
+		ORDER BY a.attempt_number ASC, t.id ASC
+	`, jobID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var result []domain.AttemptLogs
+	indexByAttempt := make(map[string]int)
+	for rows.Next() {
+		var attemptID string
+		var attemptNumber int32
+		var chunk string
+		if err := rows.Scan(&attemptID, &attemptNumber, &chunk); err != nil {
+			return nil, err
+		}
+		i, ok := indexByAttempt[attemptID]
+		if !ok {
+			result = append(result, domain.AttemptLogs{AttemptID: attemptID, AttemptNumber: attemptNumber})
+			i = len(result) - 1
+			indexByAttempt[attemptID] = i
+		}
+		result[i].Chunks = append(result[i].Chunks, chunk)
+	}
+	return result, rows.Err()
+}
+
 func (r *Repository) CancelJob(ctx context.Context, id string) (domain.Job, error) {
 	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {

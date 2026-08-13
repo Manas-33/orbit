@@ -440,3 +440,78 @@ func TestGraphFailurePropagation(t *testing.T) {
 	require.Equal(t, domain.JobStateCancelled, cJob.State)
 	require.Equal(t, "upstream dependency failed", cJob.LastError)
 }
+
+// TestJobLogsAndAttempts covers the read APIs: a job that fails once then succeeds
+// should expose both attempts (with their exit codes/states) and their logs grouped
+// per attempt in order.
+func TestJobLogsAndAttempts(t *testing.T) {
+	pool, cleanup := newTestDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	repo := persistence.NewRepository(pool, 30*time.Second)
+
+	job, err := repo.CreateJob(ctx, domain.CreateJobRequest{
+		Image:          "alpine:3.20",
+		Command:        []string{"true"},
+		TimeoutSeconds: 30,
+		RetryPolicy:    domain.RetryPolicy{MaxAttempts: 2, BackoffSeconds: 1},
+	})
+	require.NoError(t, err)
+
+	w, err := repo.RegisterWorker(ctx, "logs-worker", 4, "api-key")
+	require.NoError(t, err)
+
+	// Attempt 1: lease, stream two log chunks, then fail (-> retry).
+	a1, _, err := repo.LeaseJob(ctx, w.ID)
+	require.NoError(t, err)
+	require.NoError(t, repo.AppendLog(ctx, a1.ID, "attempt1-line1", 500))
+	require.NoError(t, repo.AppendLog(ctx, a1.ID, "attempt1-line2", 500))
+	state, err := repo.ReportResult(ctx, persistence.ReportResultInput{
+		WorkerID:      w.ID,
+		AttemptID:     a1.ID,
+		JobID:         job.ID,
+		TerminalState: domain.JobStateFailed,
+		ExitCode:      3,
+		ErrorMessage:  "boom",
+	})
+	require.NoError(t, err)
+	require.Equal(t, domain.JobStateRetrying, state)
+
+	time.Sleep(1100 * time.Millisecond) // clear the retry backoff
+
+	// Attempt 2: lease, stream one chunk, complete.
+	a2, _, err := repo.LeaseJob(ctx, w.ID)
+	require.NoError(t, err)
+	require.NotEqual(t, a1.ID, a2.ID)
+	require.NoError(t, repo.AppendLog(ctx, a2.ID, "attempt2-done", 500))
+	_, err = repo.ReportResult(ctx, persistence.ReportResultInput{
+		WorkerID:      w.ID,
+		AttemptID:     a2.ID,
+		JobID:         job.ID,
+		TerminalState: domain.JobStateCompleted,
+		ExitCode:      0,
+	})
+	require.NoError(t, err)
+
+	// Attempts: two, ordered, with the right states and exit codes.
+	attempts, err := repo.JobAttempts(ctx, job.ID)
+	require.NoError(t, err)
+	require.Len(t, attempts, 2)
+	require.Equal(t, int32(1), attempts[0].AttemptNumber)
+	require.Equal(t, domain.JobStateFailed, attempts[0].State)
+	require.NotNil(t, attempts[0].ExitCode)
+	require.Equal(t, int32(3), *attempts[0].ExitCode)
+	require.Equal(t, "boom", attempts[0].ErrorMessage)
+	require.Equal(t, int32(2), attempts[1].AttemptNumber)
+	require.Equal(t, domain.JobStateCompleted, attempts[1].State)
+
+	// Logs: grouped per attempt, in arrival order.
+	logs, err := repo.JobLogs(ctx, job.ID)
+	require.NoError(t, err)
+	require.Len(t, logs, 2)
+	require.Equal(t, int32(1), logs[0].AttemptNumber)
+	require.Equal(t, []string{"attempt1-line1", "attempt1-line2"}, logs[0].Chunks)
+	require.Equal(t, int32(2), logs[1].AttemptNumber)
+	require.Equal(t, []string{"attempt2-done"}, logs[1].Chunks)
+}

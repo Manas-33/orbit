@@ -74,6 +74,8 @@ Every route except `/healthz` requires `Authorization: Bearer $ORBIT_API_KEY`.
 | `POST /jobs` | Submit a job |
 | `GET /jobs?state=&limit=` | List jobs |
 | `GET /jobs/{id}` | Fetch a job |
+| `GET /jobs/{id}/attempts` | Per-attempt history (retry audit trail) |
+| `GET /jobs/{id}/logs` | Captured logs, grouped by attempt (capped per attempt) |
 | `POST /jobs/{id}/cancel` | Request cancellation |
 | `POST /jobs/{id}/retry` | Requeue a failed/cancelled job |
 | `POST /graphs` | Submit a DAG of dependent jobs |
