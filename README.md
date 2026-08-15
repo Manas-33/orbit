@@ -137,6 +137,8 @@ The scheduler exposes Prometheus metrics at `GET /metrics` (unauthenticated): di
 percentiles, queue depth by state, retry / worker-reap / lease-expiry counters, and active worker
 and lease gauges.
 
+![The provisioned Orbit Overview dashboard under a synthetic workload](deploy/grafana/orbit-overview.png)
+
 A Prometheus + Grafana stack with a provisioned **Orbit Overview** dashboard is included behind a
 compose profile:
 
