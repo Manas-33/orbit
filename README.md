@@ -4,6 +4,14 @@ Orbit is a distributed task orchestration engine. A Go scheduler hands work to a
 Python workers over gRPC, and each worker runs its task in an isolated Docker container.
 PostgreSQL is the single source of truth for the job queue, worker leases, and attempt history.
 
+## Demo: a worker dies mid-job, the reaper recovers it
+
+![Orbit recovering a job after its worker is killed mid-flight](demo/orbit-demo.gif)
+
+One command, `make demo`, starts the scheduler, Postgres, and two workers, submits a job,
+then kills the worker running it. The scheduler's reaper detects the dead worker, reclaims its
+lease, and the job finishes on the surviving worker. No job lost. See [`demo/`](demo/).
+
 ## Highlights
 
 - **Race-free, priority-ordered queue** — workers claim jobs transactionally with
