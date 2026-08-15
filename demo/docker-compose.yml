@@ -1,0 +1,82 @@
+name: orbit-demo
+
+# Self-contained demo stack, deliberately separate from the repo's canonical
+# docker-compose.yml. Two differences make it good for a screen recording but
+# wrong for the production-shaped base compose, which is why it lives here:
+#
+#   1. Two named workers (orbit-demo-worker-1/2) so the chaos script can kill a
+#      specific one by name and a surviving peer can take over.
+#   2. Compressed fault-detection timers (HEARTBEAT_TTL 6s) so a dead worker is
+#      reaped in ~5-8s instead of the base compose's ~30s.
+#
+# It reuses the same Dockerfiles and migrations as the base compose; only the
+# service wiring differs. Run it with `make demo` (see demo/README.md).
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: orbit
+      POSTGRES_USER: orbit
+      POSTGRES_PASSWORD: orbit
+    # No host port and no persistent volume: the demo starts from a clean queue
+    # every time and won't clash with a Postgres already bound to :5432.
+    volumes:
+      - ../migrations:/docker-entrypoint-initdb.d
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U orbit -d orbit"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+      start_period: 3s
+
+  scheduler:
+    build:
+      context: ..
+      dockerfile: deploy/docker/scheduler.Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      ORBIT_DATABASE_URL: postgres://orbit:orbit@postgres:5432/orbit?sslmode=disable
+      ORBIT_API_KEY: orbit-dev-key
+      # Demo-only timers. Workers heartbeat at HEARTBEAT_TTL/2 (advertised by the
+      # scheduler), so this single knob sets the whole fault-detection cadence:
+      # heartbeat every 3s, declared stale at 6s, reaper sweeps every 2s.
+      ORBIT_HEARTBEAT_TTL: 6s
+      ORBIT_REAPER_INTERVAL: 2s
+      ORBIT_DISPATCH_INTERVAL: 1s
+      ORBIT_LEASE_DURATION: 15s
+    ports:
+      - "8080:8080"
+
+  worker-1:
+    build:
+      context: ..
+      dockerfile: deploy/docker/worker.Dockerfile
+    container_name: orbit-demo-worker-1
+    depends_on:
+      - scheduler
+    environment:
+      ORBIT_SCHEDULER_ADDR: scheduler:9090
+      ORBIT_API_KEY: orbit-dev-key
+      ORBIT_WORKER_HOSTNAME: orbit-demo-worker-1
+      ORBIT_WORKER_CAPACITY: 2
+    # The worker launches each task as a sibling container via the host Docker daemon.
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+
+  worker-2:
+    build:
+      context: ..
+      dockerfile: deploy/docker/worker.Dockerfile
+    container_name: orbit-demo-worker-2
+    depends_on:
+      - scheduler
+    environment:
+      ORBIT_SCHEDULER_ADDR: scheduler:9090
+      ORBIT_API_KEY: orbit-dev-key
+      ORBIT_WORKER_HOSTNAME: orbit-demo-worker-2
+      ORBIT_WORKER_CAPACITY: 2
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
